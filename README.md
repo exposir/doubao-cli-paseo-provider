@@ -1,7 +1,7 @@
 <div align="center">
   <img src="icon.png" width="112" alt="Doubao CLI provider for Paseo">
   <h1>doubao-cli-paseo-provider</h1>
-  <p><strong>Use the Doubao CLI from Paseo</strong> — streaming turns, native session resume, and a model catalogue discovered from the CLI itself.</p>
+  <p><strong>Use the Doubao CLI from Paseo</strong> — streaming turns, native session resume, dynamic model discovery, and an optional self-owned ACP v1 driver.</p>
   <p>
     <a href="https://github.com/exposir/doubao-cli-paseo-provider/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/exposir/doubao-cli-paseo-provider/actions/workflows/ci.yml/badge.svg"></a>
     <img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue.svg">
@@ -41,18 +41,33 @@ skills, reasoning, plans, and conversation replay.
 flowchart LR
     A[Paseo client] -->|WebSocket| B[Paseo daemon]
     B --> C[doubao provider plugin]
-    C -->|spawn per turn| D[doubao CLI]
-    D -->|stream-json on stdout| C
-    C -->|timeline events| B
+    C -->|stream-json per turn or ACP stdio| D[doubao CLI]
+    D -->|NDJSON / JSON-RPC 2.0| C
+    C -->|timeline & permission events| B
     B --> A
 ```
 
-In the default transport, each turn is one CLI process with the prompt sent over stdin (`-p -`).
+Two transports are built in (zero extra runtime dependencies):
+
+- **`stream-json` (default)** — spawns one CLI process per turn with the prompt piped on stdin (`-p -`) and resumes via `--resume <native-id>`:
 
 ```bash
 doubao --resume <native-id> -p - --output-format stream-json \
        -C <workspace> --model <id> --effort <level> --permission-mode <mode>
 ```
+
+- **`acp` (opt-in via `DOUBAO_PASEO_TRANSPORT=acp`)** — speaks bidirectional JSON-RPC 2.0 directly to `doubao acp serve`, reclaims idle processes automatically, and transparently reloads bound cloud sessions via `session/load`.
+
+| Capability | `stream-json` (default) | `acp` (`DOUBAO_PASEO_TRANSPORT=acp`) |
+| --- | --- | --- |
+| Process model | 1 process per turn, 0 idle RSS | Persistent stdio session, reclaimed after 5 min idle |
+| Native session resume | `--resume <native-id>` | `session/load` (transparent hot reload) |
+| Interactive tool approvals | No (headless CLI auto-denies server approvals) | Yes (`session/request_permission` → `paseo permit`) |
+| Interactive questions | No | Yes (`elicitation/create` → Paseo `question`) |
+| Image input | Text summary | Real Doubao Read vision via session-private temp files |
+| Workspace text & `systemPrompt` | Prompt text formatting | `resource_link` + `fs/read_text_file` (64 KiB cap) & clean first-turn `systemPrompt` |
+| Slash commands, skills, plans, reasoning | No | Yes (`command` vs `skill` kinds, reasoning stream, plan updates) |
+| `stdio` MCP forwarding | No | Yes |
 
 ## Requirements
 
@@ -200,7 +215,7 @@ canceled. A dismissible banner at session start explains how approvals work. Set
 npm install
 npm run typecheck
 npm test          # unit tests, no CLI needed
-npm run test:live # unit tests + real CLI (one short completion)
+npm run test:live # unit tests + five real CLI checks
 npm run e2e       # throwaway daemon: install, run, resume
 npm run e2e:draw  # three-turn drawing flow
 npm run soak      # 20 real turns: RSS, leaked processes, restart resume
@@ -217,7 +232,7 @@ npm run scenarios # everyday tasks, image generation, long task, concurrency cap
 | `errors.test.ts` | stderr cleanup, error codes |
 | `session.test.ts` | state machine against a fake CLI: resume, interrupts, timeouts, close |
 | `provider.test.ts` | registration, capabilities, dispatch, concurrency, failure paths |
-| `cli.test.ts` | last-protocol-line extraction |
+| `cli.test.ts` | last-protocol-line extraction, ACP flag stripping, version and `installation.inspect` probes |
 | `limits.test.ts` | env overrides, invalid values, UTF-8 truncation |
 | `performance.test.ts` | 20k deltas stay linear |
 | `reaper.test.ts` | orphan sweep touches marked processes only |
@@ -228,10 +243,10 @@ See [docs/TESTING.md](docs/TESTING.md) for the full matrix and environment varia
 
 ## Compatibility and status
 
-- Paseo plugin SDK: verified (`typecheck + test`) against **0.15.0** and **0.17.6**; daemon E2E verified on **0.17.4** and **0.17.6** (both `stream-json` and `acp`).
+- Paseo plugin SDK: verified (`typecheck + test`) against **0.17.6** (251/251 unit tests) and **0.15.0** (250/250 unit tests; 1 `request.cancel` test skipped because 0.15.0 does not advertise that capability); daemon E2E verified on **0.17.4** and **0.17.6** (both `stream-json` and `acp`).
 - Doubao CLI: **2.38.4** (live cloud verified on Linux).
-- Tests: **233 unit** tests (including **55 ACP tests**) plus **4 live cloud tests** (**237/237** passing with `DOUBAO_LIVE=1`).
-- Live ACP verification (Doubao 2.38.4 + Paseo 0.17.6): dual-transport daemon E2E, multi-step web search + 15 consecutive interactive `Bash` approvals via `paseo permit`, real `elicitation/create` single-select question round-trip, real PNG vision via `prompt.image`, workspace `resource_link` + `fs/read_text_file`, `systemPrompt` injection, idle eviction + transparent `session/load` hot reload, and live `session/cancel` interrupt with zero orphan processes.
+- Tests & coverage: **251 unit tests** (including **69 ACP tests**) + **5 live CLI tests** — **256/256 passing** with `DOUBAO_LIVE=1` (0 failed, 0 skipped). Server V8 coverage (`dist/server/*.js`): **96.98% lines / 87.49% branches / 96.46% functions**.
+- Live ACP verification (Doubao 2.38.4 + Paseo 0.17.6): dual-transport daemon E2E, multi-step web search + 15 consecutive interactive `Bash` approvals via `paseo permit`, real `elicitation/create` single-select question round-trip, real 64×64 PNG color vision via `prompt.image` (with temp file/dir cleanup verified), workspace `resource_link` + `fs/read_text_file`, `command`/`skill` classification, `systemPrompt` injection, `installation.inspect` version probing, idle eviction + transparent `session/load` hot reload, and live `session/cancel` interrupt with zero orphan processes.
 - Scenarios (`stream-json`): **8/8** — quick answer, news search, file write, code reading, multi-turn, image, long task with a concurrency probe.
 - Soak (`stream-json`): **20 turns**, daemon RSS flat (166 MB peak, 0 MB growth), zero leaked processes, resume after restart.
 - Interrupt: a real image turn stopped mid-flight, zero Doubao processes left, agent back to idle.

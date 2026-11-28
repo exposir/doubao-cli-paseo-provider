@@ -5,14 +5,14 @@ Four layers, cheapest first. Each layer is independently runnable.
 | Layer | Command | Needs CLI | Needs login | Model calls |
 | --- | --- | --- | --- | --- |
 | Unit | `npm test` | no | no | 0 |
-| Live CLI | `npm run test:live` | yes | yes | 1 short completion |
+| Live CLI | `npm run test:live` | yes | yes | 3 turns |
 | Daemon E2E | `npm run e2e` | yes | yes | 2 text turns |
 | Drawing E2E | `npm run e2e:draw` | yes | yes | 2 image turns + 1 text turn |
 
 ## Unit
 
 `npm test` compiles with `tsc` and runs `node --test` over `dist/test/`. It runs
-233 unit tests, including 55 ACP tests, and skips four live tests by default.
+251 unit tests, including 69 ACP tests, and skips five live tests by default.
 The same suite runs with the Paseo 0.15.0 and 0.17.6 plugin SDKs. ACP launch wrapping
 and request cancellation are exercised when the SDK advertises those capabilities.
 
@@ -54,10 +54,10 @@ the capped variant in ~15 ms. A 2,000-delta burst produces fewer than 32 timelin
 
 `npm run test:live` adds the tests gated by `DOUBAO_LIVE=1`:
 
-- `live.test.ts` — real `doubao model list --output-format json` and `doubao --list --output-format json`
-- `live-provider.test.ts` — opens a provider connection in-process, sends one prompt, waits for `session.turn: completed`, asserts the assistant text and that `session.persistence` fired
+- `live.test.ts` runs two real CLI probes for model and session lists.
+- `live-provider.test.ts` runs three turns. It verifies replies and session persistence over both transports and exercises ACP installation probing, command and skill kinds, system instructions, workspace text attachments, PNG color recognition, and temporary image cleanup.
 
-These need a logged-in CLI (`doubao auth status` exits 0). They cost one short model call.
+These tests need a logged-in CLI (`doubao auth status` exits 0).
 The ACP suite uses a local stdio fixture and exercises process behavior with short,
 per-test limits, including `idleRuntimeMs` (`DOUBAO_PASEO_IDLE_MS` in the daemon).
 

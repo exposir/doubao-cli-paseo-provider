@@ -176,3 +176,46 @@ test("huge tool output is truncated before it reaches the timeline", () => {
     assert.ok(Buffer.byteLength(item.detail.output ?? "") < 70 * 1024);
   }
 });
+
+test("write and fetch details preserve content and mark truncated CLI output", () => {
+  const write = buildToolItem({
+    kind: "call",
+    callId: "w",
+    name: "Write",
+    input: { file_path: "/tmp/new.txt", content: "new content" },
+  }, {
+    kind: "result", callId: "w", isError: false, output: "written",
+  });
+  assert.equal(write.detail.type, "write");
+  if (write.detail.type === "write") {
+    assert.equal(write.detail.filePath, "/tmp/new.txt");
+    assert.equal(write.detail.content, "new content");
+  }
+
+  const populatedFetch = buildToolItem({
+    kind: "call",
+    callId: "f",
+    name: "Fetch",
+    input: { url: "https://example.test/data" },
+  }, {
+    kind: "result", callId: "f", isError: false, output: "partial response", contentStatus: "truncated",
+  });
+  assert.equal(populatedFetch.detail.type, "fetch");
+  if (populatedFetch.detail.type === "fetch") {
+    assert.equal(populatedFetch.detail.url, "https://example.test/data");
+    assert.equal(populatedFetch.detail.result, "partial response\n[truncated]");
+  }
+
+  const emptyFetch = buildToolItem({
+    kind: "call",
+    callId: "e",
+    name: "Fetch",
+    input: { url: "https://example.test/empty" },
+  }, {
+    kind: "result", callId: "e", isError: false, output: "", contentStatus: "truncated",
+  });
+  assert.equal(emptyFetch.detail.type, "fetch");
+  if (emptyFetch.detail.type === "fetch") {
+    assert.equal(emptyFetch.detail.result, "[output truncated by CLI]");
+  }
+});

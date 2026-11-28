@@ -41,6 +41,7 @@ import {
   records,
   toAcpMcpServers,
 } from "../server/acp-protocol.js";
+import { AcpTimeline } from "../server/acp-timeline.js";
 import { baseCliArgs, hasAcpFlag } from "../server/cli.js";
 import { createDoubaoProvider, resolveTransport } from "../server/provider.js";
 import type { Limits } from "../server/limits.js";
@@ -146,10 +147,18 @@ rl.on("line", (line) => {
     if (pending.scenario === "elicitation-deny") {
       chunk(pending.sessionId, "agent_message_chunk", "questions cancelled");
       finish(pending.id, pending.sessionId);
+    } else if (msg.result?.action === "cancel"
+      && (pending.scenario === "elicitation-unsupported" || pending.scenario === "elicitation-no-permission")) {
+      chunk(pending.sessionId, "agent_message_chunk", "unsupported questions cancelled");
+      finish(pending.id, pending.sessionId);
     } else if (msg.result?.action === "accept" && pending.scenario !== "elicitation-stall") {
       chunk(pending.sessionId, "agent_message_chunk", "questions answered");
       finish(pending.id, pending.sessionId);
     }
+    return;
+  }
+  if (!method && id === "unknown-1" && pending) {
+    finish(pending.id, pending.sessionId);
     return;
   }
   if (!method && (id === "fs-read-1" || id === "fs-read-slice-1") && pending) {
@@ -173,7 +182,10 @@ rl.on("line", (line) => {
       if (process.env.FAKE_INITIALIZE_HANG) {
         console.error("connection to Doubao timed out");
       } else if (params.protocolVersion === 1 && params.clientInfo.name === "paseo" && params.clientInfo.version === "1") {
-        response(id, { protocolVersion: 1, agentInfo: { name: "doubao", version: "2.38.4" } });
+        response(id, {
+          protocolVersion: Number(process.env.FAKE_PROTOCOL_VERSION ?? 1),
+          agentInfo: { name: "doubao", version: "2.38.4" },
+        });
       } else reject(id, -32602, "initialize params invalid");
       break;
     case "session/new": {
@@ -230,10 +242,15 @@ rl.on("line", (line) => {
       if (scenario === "busy") return reject(id, -32901, "busy");
       if (scenario === "missing") return reject(id, -32002, "not_found");
       if (scenario === "rpc-canceled") return reject(id, -32800, "requestCancelled");
+      if (scenario === "invalid-stop") {
+        pending = undefined;
+        return response(id, { stopReason: "invalid" });
+      }
       if (scenario === "crash") {
         console.error("[cli-chat] cloud transport closed 中文");
         process.exit(9);
       }
+      if (scenario === "exit4") process.exit(4);
       if (scenario === "stderr-heartbeat") {
         const timer = setInterval(() => process.stderr.write("working\\n"), 60);
         setTimeout(() => {
@@ -271,14 +288,9 @@ rl.on("line", (line) => {
       }
       if (scenario.startsWith("elicitation")) {
         pending = { id, sessionId, scenario };
-        send({ id: "elicitation-1", method: "elicitation/create", params: {
-          mode: "form",
-          sessionId,
-          message: "Configure the project",
-          requestedSchema: {
-            type: "object",
-            required: ["color", "features", "name", "framework"],
-            properties: {
+        const properties = scenario === "elicitation-unsupported"
+          ? { unsupported: { type: "boolean", title: "Unsupported" } }
+          : {
               color: {
                 type: "string", title: "Color",
                 oneOf: [{ const: "red", title: "Red" }, { const: "blue", title: "Blue" }],
@@ -298,7 +310,15 @@ rl.on("line", (line) => {
               },
               "framework:text": { type: "string", title: "Other framework" },
               notes: { type: "string", title: "Notes" },
-            },
+            };
+        send({ id: "elicitation-1", method: "elicitation/create", params: {
+          mode: "form",
+          sessionId,
+          message: "Configure the project",
+          requestedSchema: {
+            type: "object",
+            required: ["color", "features", "name", "framework"],
+            properties,
           },
         } });
         return;
@@ -306,7 +326,7 @@ rl.on("line", (line) => {
       if (scenario === "fs-read" || scenario === "fs-read-slice") {
         pending = { id, sessionId, scenario };
         const target = text.split("\n")[1] || process.env.FAKE_FS_TARGET || join(dir, "notes.txt");
-        const fsParams = { sessionId, path: target };
+        const fsParams = { sessionId: process.env.FAKE_FS_SESSION || sessionId, path: target };
         if (scenario === "fs-read-slice") {
           fsParams.line = 2;
           fsParams.limit = 2;
@@ -315,6 +335,11 @@ rl.on("line", (line) => {
         if (process.env.FAKE_FS_LIMIT) fsParams.limit = Number(process.env.FAKE_FS_LIMIT);
         const requestId = scenario === "fs-read-slice" ? "fs-read-slice-1" : "fs-read-1";
         send({ id: requestId, method: "fs/read_text_file", params: fsParams });
+        return;
+      }
+      if (scenario === "unknown-reverse") {
+        pending = { id, sessionId, scenario };
+        send({ id: "unknown-1", method: "unknown/method", params: { sessionId } });
         return;
       }
       if (scenario === "utf-assistant" || scenario === "utf-reasoning" || scenario === "utf-shared") {
@@ -621,6 +646,48 @@ test("ACP tool cards normalize snake_case input, retain diffs and locations, and
   assert.deepEqual(switching.detail, {
     type: "plain_text", label: "Switch mode", icon: "sparkles", text: "plan",
   });
+  const deleted = buildAcpToolItem({
+    kind: "delete", title: "Delete file", rawInput: { file_path: "/work/old.txt" },
+    rawOutput: { diff: "@@ -1 +0,0 @@\n-old" },
+  }, "deleted");
+  assert.equal(deleted.detail.type, "edit");
+  if (deleted.detail.type === "edit") {
+    assert.equal(deleted.detail.filePath, "/work/old.txt");
+    assert.equal(deleted.detail.newString, "");
+  }
+});
+
+test("ACP timeline closes running tools correctly and preserves an earlier diff during content updates", () => {
+  type TimelineItem = Extract<ProviderEvent, { type: "timeline.item" }>["item"];
+  const events: TimelineItem[] = [];
+  const timeline = new AcpTimeline("turn", 1024, 1024, (item) => events.push(item));
+  timeline.update({
+    sessionUpdate: "tool_call", toolCallId: "edit", kind: "edit", title: "Edit",
+    status: "in_progress", rawInput: { file_path: "/work/a", old_string: "old", new_string: "new" },
+    content: [{ type: "diff", path: "/work/a", oldText: "old", newText: "new", diff: "@@ -1 +1 @@" }],
+  });
+  timeline.update({
+    sessionUpdate: "tool_call_update", toolCallId: "edit", status: "in_progress",
+    content: [{ type: "content", content: { type: "text", text: "still editing" } }],
+  });
+  timeline.finish("failed");
+  const failed = events.at(-1);
+  assert.ok(failed?.type === "tool_call");
+  assert.equal(failed.status, "failed");
+  assert.equal(failed.detail.type, "edit");
+  if (failed.detail.type === "edit") assert.equal(failed.detail.unifiedDiff, "@@ -1 +1 @@");
+
+  const canceledEvents: TimelineItem[] = [];
+  const canceled = new AcpTimeline("cancel", 1024, 1024, (item) => canceledEvents.push(item));
+  canceled.update({
+    sessionUpdate: "tool_call", toolCallId: "read", kind: "read", title: "Read",
+    status: "in_progress", rawInput: { file_path: "/work/a" },
+  });
+  canceled.finish("canceled");
+  const item = canceledEvents.at(-1);
+  assert.ok(item?.type === "tool_call");
+  assert.equal(item.status, "canceled");
+  assert.equal(item.error, null);
 });
 
 test("ACP permission builder maps known allow and deny actions using tool details", () => {
@@ -751,6 +818,32 @@ test("ACP elicitation maps Paseo questions and constructs schema-valid answers",
   });
   assert.deepEqual(buildAcpElicitationResponse(spec, { behavior: "deny" }), { action: "cancel" });
   assert.deepEqual(buildAcpElicitationResponse(spec, { behavior: "allow" }), { action: "cancel" });
+  assert.deepEqual(buildAcpElicitationResponse(spec, {
+    behavior: "allow", updatedInput: {},
+  }), { action: "cancel" });
+  assert.deepEqual(buildAcpElicitationResponse(spec, {
+    behavior: "allow", updatedInput: { answers: {} },
+  }), { action: "cancel" });
+  assert.deepEqual(buildAcpElicitationResponse(spec, {
+    behavior: "allow", updatedInput: { answers: { Color: " " } },
+  }), { action: "cancel" });
+
+  const noOther = buildAcpElicitationRequest("question-no-other", {
+    message: "Choose one",
+    requestedSchema: {
+      type: "object",
+      required: ["choice"],
+      properties: {
+        choice: {
+          type: "string", title: "Choice",
+          oneOf: [{ const: "yes", title: "Yes" }],
+        },
+      },
+    },
+  });
+  assert.deepEqual(buildAcpElicitationResponse(noOther, {
+    behavior: "allow", updatedInput: { answers: { Choice: "Something else" } },
+  }), { action: "cancel" });
 
   const duplicates = buildAcpElicitationRequest("question-2", {
     message: "Choose",
@@ -841,6 +934,63 @@ test("ACP JSON-RPC rejects timed out and aborted requests and ignores their late
     '{"jsonrpc":"2.0","id":3,"result":{"value":3}}',
   ].join("\n"));
   assert.deepEqual(await next, { value: 3 });
+});
+
+test("ACP JSON-RPC rejects malformed responses and reports synchronous reverse-handler failures", async () => {
+  const malformedInput = new PassThrough();
+  const malformedOutput = new PassThrough();
+  const malformed = new AcpJsonRpcClient(malformedInput, malformedOutput);
+  const pending = malformed.request("missing-result", {}, { timeoutMs: 500 });
+  malformedInput.write('{"jsonrpc":"2.0","id":1}\n');
+  await assert.rejects(pending, { code: "ACP_PROTOCOL_ERROR" });
+
+  const reverseInput = new PassThrough();
+  const reverseOutput = new PassThrough();
+  const replies: unknown[] = [];
+  reverseOutput.on("data", (chunk: Buffer) => replies.push(JSON.parse(chunk.toString())));
+  const client = new AcpJsonRpcClient(reverseInput, reverseOutput, {
+    request: () => {
+      throw new Error("reverse handler failed");
+    },
+  });
+  reverseInput.write('{"jsonrpc":"2.0","id":"reverse","method":"explode","params":{}}\n');
+  assert.deepEqual(replies, [{
+    jsonrpc: "2.0",
+    id: "reverse",
+    error: { code: -32603, message: "reverse handler failed" },
+  }]);
+});
+
+test("ACP JSON-RPC rejects missing session ids and refuses concurrent session/new requests", async () => {
+  const missingIdInput = new PassThrough();
+  const missingIdClient = new AcpJsonRpcClient(missingIdInput, new PassThrough());
+  const missingId = missingIdClient.newSession({}, { timeoutMs: 500 }, () => undefined);
+  missingIdInput.write('{"jsonrpc":"2.0","id":1,"result":{}}\n');
+  await assert.rejects(missingId, { code: "ACP_PROTOCOL_ERROR" });
+
+  const busyInput = new PassThrough();
+  const busyClient = new AcpJsonRpcClient(busyInput, new PassThrough());
+  const received: string[] = [];
+  const first = busyClient.newSession({}, { timeoutMs: 500 }, (id) => received.push(id));
+  await assert.rejects(busyClient.newSession({}, { timeoutMs: 500 }, () => undefined), {
+    code: "DOUBAO_SESSION_BUSY",
+  });
+  busyInput.write('{"jsonrpc":"2.0","id":1,"result":{"sessionId":"native"}}\n');
+  await first;
+  assert.deepEqual(received, ["native"]);
+});
+
+test("ACP JSON-RPC fails an oversized NDJSON line without crashing the caller", async () => {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const protocolErrors: string[] = [];
+  const client = new AcpJsonRpcClient(input, output, {
+    protocolError: (error) => protocolErrors.push(error.code),
+  });
+  const pending = client.request("oversized", {}, { timeoutMs: 5000 });
+  input.write(Buffer.alloc(8 * 1024 * 1024 + 1, 0x78));
+  await assert.rejects(pending, { code: "ACP_PROTOCOL_ERROR" });
+  assert.deepEqual(protocolErrors, ["ACP_PROTOCOL_ERROR"]);
 });
 
 test("ACP discovery uses cached model list and paginated session list returns loadable persistence", async (t) => {
@@ -946,6 +1096,44 @@ test("ACP skips systemPrompt for slash commands and resumed sessions", async (t)
   assert.deepEqual(resumed?.params?.prompt, [{ type: "text", text: "hello" }]);
 });
 
+test("ACP systemPrompt prepends to a non-text resource link without entering the user timeline", async (t) => {
+  const a = await attach(fixture(t));
+  const filePath = join(a.dir, "context.txt");
+  writeFileSync(filePath, "resource context");
+  await a.open("resource", { config: { systemPrompt: "Follow resource instructions" } });
+  const from = a.events.length;
+  await a.connection.send({
+    type: "session.prompt", sessionId: "resource", prompt: {
+      clientMessageId: "resource", delivery: "auto", input: { type: "message", content: [
+        { type: "uploaded_file", id: "context", path: filePath, size: 16,
+          fileName: "context.txt", mimeType: "text/plain" },
+      ] },
+    },
+  });
+  await a.event("session.turn", ({ state }) => state === "completed", from);
+  const blocks = records(a.wire().find(({ method }) => method === "session/prompt")?.params?.prompt);
+  assert.equal(blocks[0]?.type, "text");
+  assert.match(String(blocks[0]?.text),
+    /^\[System instructions\]\nFollow resource instructions\n\n\[User message\]\n$/);
+  assert.equal(blocks[1]?.type, "resource_link");
+  assert.match(String(blocks[1]?.uri), /context\.txt$/);
+  const user = a.events.find((event, index) => index >= from && event.type === "timeline.item" &&
+    event.item.type === "user_message");
+  assert.ok(user?.type === "timeline.item" && user.item.type === "user_message");
+  assert.doesNotMatch(user.item.text, /System instructions/);
+  assert.match(user.item.text, /context\.txt/);
+});
+
+test("ACP systemPrompt and user text share the prompt-byte budget", async (t) => {
+  const a = await attach(fixture(t), { limits: { maxPromptBytes: 32 } });
+  await a.open("large-prompt", {
+    config: { systemPrompt: "123456789012345678901234567890" },
+  });
+  const failed = await a.run("hello", "large-prompt");
+  assert.equal(failed.state, "failed");
+  assert.equal(failed.error?.code, "PROMPT_TOO_LARGE");
+});
+
 test("ACP session/load not_found clears stale persistence, warns and falls back to session/new", async (t) => {
   const a = await attach(fixture(t));
   await a.open("s", { persistence: saved("missing"), history: "replay" });
@@ -1009,6 +1197,37 @@ test("ACP fs/read_text_file serves bounded workspace text with line slicing and 
     const reply = a.wire().filter(({ id }) => id === "fs-read-1").at(-1);
     assert.equal(asRecord(reply?.error)?.code, -32602, target);
     assert.match(String(asRecord(reply?.error)?.message), new RegExp(expectedError));
+  }
+});
+
+test("ACP fs/read_text_file rejects invalid ranges, invalid UTF-8, and the wrong session", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "doubao-fs-invalid-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const textFile = join(dir, "text.txt");
+  const invalidUtf8 = join(dir, "invalid-utf8.txt");
+  writeFileSync(textFile, "one\ntwo\nthree");
+  writeFileSync(invalidUtf8, Buffer.from([0xff, 0xfe]));
+
+  const cases = [
+    [{ FAKE_FS_TARGET: textFile, FAKE_FS_LINE: "0" }, /line must be a positive integer/],
+    [{ FAKE_FS_TARGET: textFile, FAKE_FS_LINE: "-1" }, /line must be a positive integer/],
+    [{ FAKE_FS_TARGET: textFile, FAKE_FS_LINE: "1.5" }, /line must be a positive integer/],
+    [{ FAKE_FS_TARGET: textFile, FAKE_FS_LIMIT: "0" }, /limit must be a positive integer/],
+    [{ FAKE_FS_TARGET: textFile, FAKE_FS_LIMIT: "-1" }, /limit must be a positive integer/],
+    [{ FAKE_FS_TARGET: textFile, FAKE_FS_LIMIT: "1.5" }, /limit must be a positive integer/],
+    [{ FAKE_FS_TARGET: invalidUtf8 }, /not valid UTF-8 text/],
+    [{ FAKE_FS_TARGET: textFile, FAKE_FS_SESSION: "wrong-session" }, /Unknown ACP session/],
+  ] as const;
+
+  for (const [env, expected] of cases) {
+    const a = await attach(fixture(t, env));
+    await a.open("s", { config: { cwd: dir } });
+    const from = a.events.length;
+    await a.connection.send(prompt("fs-read"));
+    await a.event("session.turn", ({ state }) => state === "completed", from);
+    const reply = a.wire().find(({ id }) => id === "fs-read-1");
+    assert.equal(asRecord(reply?.error)?.code, -32602);
+    assert.match(String(asRecord(reply?.error)?.message), expected);
   }
 });
 
@@ -1088,6 +1307,12 @@ test("ACP materializes valid images privately and cleans them when the session c
       clientMessageId: "images", delivery: "auto", input: { type: "message", content: [
         { type: "text", text: "Inspect these images" },
         { type: "image", data: png.toString("base64"), mimeType: "image/jpeg" },
+        { type: "image", data: "QUJD", mimeType: "image/webp" },
+        { type: "image", data: "REVG", mimeType: "image/gif" },
+        { type: "image", data: "R0hJ", mimeType: "image/bmp" },
+        { type: "image", data: "SktM", mimeType: "application/octet-stream" },
+        { type: "image", data: " TQ\n", mimeType: "image/png" },
+        { type: "image", data: "AB==", mimeType: "image/png" },
         { type: "image", data: "not base64", mimeType: "image/png" },
         { type: "image", data: oversized, mimeType: "image/png" },
       ] },
@@ -1106,7 +1331,18 @@ test("ACP materializes valid images privately and cleans them when the session c
   assert.deepEqual(readFileSync(path), png);
   assert.equal(statSync(dirname(path)).mode & 0o777, 0o700);
   assert.equal(statSync(path).mode & 0o777, 0o600);
-  assert.equal(text.match(/\[Attached image \(image\/png\)\]/g)?.length, 2);
+  const imageDir = dirname(path);
+  for (const [name, bytes] of [
+    ["image-2.webp", Buffer.from("ABC")],
+    ["image-3.gif", Buffer.from("DEF")],
+    ["image-4.bmp", Buffer.from("GHI")],
+    ["image-5.bin", Buffer.from("JKL")],
+    ["image-6.png", Buffer.from("M")],
+  ] as const) {
+    assert.match(text, new RegExp(name.replace(".", "\\.")));
+    assert.deepEqual(readFileSync(join(imageDir, name)), bytes);
+  }
+  assert.equal(text.match(/\[Attached image \(image\/png\)\]/g)?.length, 3);
 
   const initialize = asRecord(a.wire().find(({ method }) => method === "initialize")?.params);
   assert.deepEqual(initialize?.clientCapabilities, {
@@ -1252,6 +1488,55 @@ test("ACP elicitation deny replies with cancel and interrupt cancels it before t
   const cancel = wire.findIndex(({ method }) => method === "session/cancel");
   assert.ok(reverse >= 0 && cancel > reverse);
   assert.deepEqual(wire[reverse].result, { action: "cancel" });
+});
+
+test("ACP deny with interrupt cancels both tool permission and elicitation turns", async (t) => {
+  const a = await attach(fixture(t));
+  for (const [sessionId, text, reverseId] of [
+    ["tool-interrupt", "permission", "permission-1"],
+    ["question-interrupt", "elicitation", "elicitation-1"],
+  ] as const) {
+    await a.open(sessionId);
+    await a.connection.send(prompt(text, sessionId));
+    const request = await a.event("session.permission", ({ sessionId: id }) => id === sessionId);
+    await a.connection.send({
+      type: "session.permission", sessionId, permissionId: request.request.id,
+      response: { behavior: "deny", interrupt: true },
+    });
+    await a.event("session.permission_resolved", ({ sessionId: id, permissionId }) =>
+      id === sessionId && permissionId === request.request.id);
+    await a.event("session.turn", ({ sessionId: id, state }) => id === sessionId && state === "canceled");
+    const wire = a.wire();
+    const reply = wire.find(({ id }) => id === reverseId);
+    assert.ok(reply);
+    const cancel = wire.slice(wire.indexOf(reply) + 1).find(({ method }) => method === "session/cancel");
+    assert.ok(reply && cancel);
+    assert.ok(wire.indexOf(reply) < wire.indexOf(cancel));
+    if (reverseId === "permission-1") {
+      assert.deepEqual(reply.result, { outcome: { outcome: "cancelled" } });
+    } else {
+      assert.deepEqual(reply.result, { action: "cancel" });
+    }
+  }
+});
+
+test("ACP elicitation cancels unsupported schemas and sessions without permission capability", async (t) => {
+  const supported = await attach(fixture(t));
+  await supported.open("unsupported");
+  const from = supported.events.length;
+  await supported.connection.send(prompt("elicitation-unsupported", "unsupported"));
+  await supported.event("session.turn", ({ sessionId, state }) => sessionId === "unsupported" && state === "completed", from);
+  assert.deepEqual(supported.wire().find(({ id }) => id === "elicitation-1")?.result, { action: "cancel" });
+  assert.equal(supported.events.some(({ type }) => type === "session.permission"), false);
+
+  const noPermission = await attach(fixture(t), { capabilities: ["prompt.message"] });
+  await noPermission.open("no-permission");
+  const noPermissionFrom = noPermission.events.length;
+  await noPermission.connection.send(prompt("elicitation-no-permission", "no-permission"));
+  await noPermission.event("session.turn", ({ sessionId, state }) =>
+    sessionId === "no-permission" && state === "completed", noPermissionFrom);
+  assert.deepEqual(noPermission.wire().find(({ id }) => id === "elicitation-1")?.result, { action: "cancel" });
+  assert.equal(noPermission.events.some(({ type }) => type === "session.permission"), false);
 });
 
 test("ACP close cancels a live turn before closing its process", async (t) => {
@@ -1486,6 +1771,49 @@ for (const [scenario, code, diagnostic] of [
     assert.ok(a.wire().some(({ type }) => type === "exit"));
   });
 }
+
+test("ACP rejects an unsupported initialize protocol version", async (t) => {
+  const a = await attach(fixture(t, { FAKE_PROTOCOL_VERSION: "2" }), { startupTimeoutMs: 500 });
+  await a.connection.send({
+    type: "session.open", sessionId: "s", requestId: "unsupported-version", history: "skip",
+    config: { cwd: a.dir, env: {}, settings: {}, mcpServers: {}, persist: true },
+  });
+  const failure = await a.event("request.failed", ({ requestId }) => requestId === "unsupported-version");
+  assert.equal(failure.error.code, "ACP_PROTOCOL_ERROR");
+  assert.match(failure.error.message, /unsupported protocol version \(2\)/);
+  assert.ok(!methods(a.wire()).includes("session/new"));
+});
+
+test("ACP child exit code 4 surfaces login_required and keeps the persisted session", async (t) => {
+  const a = await attach(fixture(t));
+  await a.open("s", { persistence: saved("old") });
+  const failed = await a.run("exit4");
+  assert.equal(failed.error?.code, "DOUBAO_LOGIN_REQUIRED");
+  assert.equal(a.events.some(({ type }) => type === "session.persistence"), false);
+  assert.equal((await a.run("after login exit")).state, "completed");
+  assert.equal(a.wire().filter(({ method }) => method === "session/load").length, 2);
+});
+
+test("ACP invalid prompt stop reasons fail with a protocol error", async (t) => {
+  const a = await attach(fixture(t));
+  await a.open();
+  const failed = await a.run("invalid-stop");
+  assert.equal(failed.error?.code, "ACP_PROTOCOL_ERROR");
+  assert.match(failed.error?.message ?? "", /invalid stop reason/);
+  assert.equal((await a.run("after invalid stop")).state, "completed");
+});
+
+test("ACP unknown reverse-RPC methods reply with method-not-found", async (t) => {
+  const a = await attach(fixture(t));
+  await a.open();
+  const from = a.events.length;
+  await a.connection.send(prompt("unknown-reverse"));
+  await a.event("session.turn", ({ state }) => state === "completed", from);
+  assert.deepEqual(a.wire().find(({ id }) => id === "unknown-1")?.error, {
+    code: -32601,
+    message: "Method not found",
+  });
+});
 
 test("ACP list has a deadline and closes its probe", async (t) => {
   const a = await attach(fixture(t, { FAKE_LIST_HANG: "1" }), { startupTimeoutMs: 250 });
