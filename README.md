@@ -263,42 +263,36 @@ npm run scenarios # everyday tasks, image generation, long task, concurrency cap
 
 See [docs/TESTING.md](docs/TESTING.md) for the full matrix and environment variables.
 
-## Compatibility and status
+## Capability status and boundaries
 
-- Type checking and unit tests cover Paseo SDK **0.15.0**, **0.17.6**, and **0.18.1**. Earlier daemon E2E and live ACP runs covered **0.17.4**, **0.17.6**, and **0.18.1**, including HTTP/SSE MCP capability filtering on 0.18.1.
-- Doubao CLI: **2.38.4** (live cloud verified on Linux and macOS).
-- The suite has **304 unit tests**, including **90 ACP tests**, and **5 live CLI tests** gated by `DOUBAO_LIVE=1`. The 0.15.0 SDK skips one unit test for request cancellation because it lacks that capability.
-- Live ACP verification (Doubao 2.38.4 + Paseo 0.17.6): dual-transport daemon E2E, multi-step web search + 15 consecutive interactive `Bash` approvals via `paseo permit`, real `elicitation/create` single-select question round-trip, real 64×64 PNG color vision via `prompt.image` (with temp file/dir cleanup verified), workspace `resource_link` + `fs/read_text_file`, `command`/`skill` classification, `systemPrompt` injection, `installation.inspect` version probing, idle eviction + transparent `session/load` hot reload, and live `session/cancel` interrupt with zero orphan processes.
-- Linux (`swas`): 8/8 live checks passed with an isolated Paseo 0.17.6 daemon, including a
-  news reply with a disclaimer, file tools, reload and resume, approval, cancellation, image
-  input, `/compact`, and a `stream-json` smoke test. Follow-up direct ACP and Paseo 0.18.1 checks verified
-  structured questions, multi-image and mixed attachments, and text delivery of generated files.
-- macOS (`menglingyu`, Paseo 0.18.1): slash commands, cloud skills, stdio MCP with HTTP
-  filtering, four pages of session listing, and four model families were exercised. Rebuilding
-  source at `970c145` verified system header removal and multi-block merging on the same live replay
-  that failed with the older deployed build.
-- Scenarios (`stream-json`): **8/8** — quick answer, news search, file write, code reading, multi-turn, image, long task with a concurrency probe.
-- Soak (`stream-json`): **20 turns**, daemon RSS flat (166 MB peak, 0 MB growth), zero leaked processes, resume after restart.
-- Interrupt: a real image turn stopped mid-flight, zero Doubao processes left, agent back to idle.
+This plugin is verified for daily Paseo use on Linux and macOS against **Doubao CLI 2.38.4** and **Paseo SDK 0.15.0 / 0.17.6 / 0.18.1**.
 
-### Known limitations
+### Implemented and verified (plugin side)
 
-- Doubao CLI 2.38.4 emits text content blocks over ACP. Generated images, files, and business-card
-  results can arrive as text, links, or paths. The CLI supplies no native output attachments in these
-  cases. Tool cards can show a diff when the CLI sends one.
-- The CLI service can kill a single turn around 90–100 s when one model request gets large. Keep prompts focused or split them.
-- The `stream-json` transport cannot route interactive approvals through Paseo. Use ACP for
-  approval prompts (see Security).
-- In `stream-json`, images remain text summaries. ACP materializes them so Doubao's native
-  Read tool can inspect the file with vision.
-- Upstream Doubao CLI 2.38.4 ACP server boundaries: `usage_update` (token/context metrics),
-  `prompt.steer` (mid-turn concurrent prompt returns `-32901 busy`), `session/revert` /
-  `session/archive`, and HTTP/SSE MCP servers (`mcpCapabilities: {}`) are not yet exposed by the
-  CLI itself.
-- ACP `availableModes` exposes `default`, `plan`, and `bypass_permissions`. The standalone CLI's
-  `auto` permission mode is unavailable over ACP.
-- The catalogue is cached for 5 minutes; account model changes can lag.
-- On `stream-json`, interrupt sends `SIGINT`, then `SIGKILL` after 3 seconds.
+| Area | Status | Notes |
+| --- | --- | --- |
+| **Streaming & rendering** | Verified | Contiguous assistant blocks merge into one message across live streams and ACP `history: "replay"` so Paseo turn collapse keeps body + disclaimer visible; leaked `<interaction_ask>` tags stream to Markdown while preserving code blocks; non-prefix `stream-json` revisions switch item ID instead of duplicating text |
+| **Approvals & questions** | Verified (ACP) | `session/request_permission` → `paseo permit` with command/path summary; `elicitation/create` single-select, comma-safe multi-select, free text, and `:text` custom answers |
+| **Tool cards & commands** | Verified (ACP) | Typed `shell` (first-line command title & approval-frame command preservation), `read`, `write` (content/diff), `edit`, `search` (candidate links), `fetch` (URL classification), `think`, `switch_mode`; `plan` updates; `command` vs `skill` classification; `stdio` MCP forwarding |
+| **Multimodal & attachments** | Verified (ACP) | Single/multi-image vision via `prompt.image` (session-private `0700`/`0600` temp files, pre-write prompt admission check, guaranteed cleanup); `resource_link` + `fs/read_text_file` (64 KiB cumulative budget); binary fallback; forward-compatible non-text ACP chunk fallbacks |
+| **Sessions & resource guards** | Verified (both) | Cross-transport native session resume (`sessionId` ↔ `doubaoSessionId`); newest-first per-item replay budgeting + `[System instructions]` stripping; independent 4 MiB reply/reasoning budgets & whole-turn `stream-json` cap across tool calls; default 4 concurrent turns; cancellable 5 s disk probe; idle reclaim + transparent `session/load`; POSIX process-group cleanup with zero orphans |
+| **Test & coverage bar** | Verified | **304** unit tests (including **90** ACP tests) pass on SDK `0.17.6`/`0.18.1` (**303** on `0.15.0`, skipping `request.cancel`); V8 coverage **97.06% lines / 89.39% branches / 97.24% functions**; **309/309** live CLI suite pass on Linux (`swas`); live daemon & ACP checks verified on Linux (`swas`) and macOS (`menglingyu`, Paseo `0.18.1`), plus `stream-json` 8/8 scenarios, 20-turn soak (166 MB flat RSS), and mid-flight interrupt |
+
+### Upstream Doubao CLI 2.38.4 boundaries (outside plugin control)
+
+| Boundary | Behavior today | Reason |
+| --- | --- | --- |
+| **Rich media & business cards** | Generated images, HTML/PDF file deliveries, and stock/train/store cards arrive as text, links, or paths rather than native Paseo media cards or output attachments | Doubao CLI `2.38.4` emits only `text` ACP content blocks (54 of 85 internal `BLOCK_*` types are unmapped upstream). The plugin already converts non-text ACP chunks if a future CLI emits them. |
+| **`auto` permission mode** | Unavailable over ACP; only `default`, `plan`, and `bypass_permissions` appear | Not exposed in Doubao CLI `2.38.4` ACP `availableModes` |
+| **Missing ACP protocol features** | No token/context meter (`usage_update`), no mid-turn steering (`prompt.steer` returns `-32901 busy`), no `session/revert` or `session/archive` | Not yet implemented by Doubao CLI `2.38.4` ACP server |
+| **HTTP / SSE MCP servers** | Filtered out by the plugin; only `stdio` MCP servers are forwarded | Doubao CLI `2.38.4` advertises `mcpCapabilities: {}` |
+| **Cloud & workflow limits** | Very large single requests can be killed around 90–100 s; `planReview` and parallel sub-agent quotas are not wired over ACP | Enforced by Doubao cloud service / CLI `2.38.4` runtime; split large prompts into smaller steps |
+
+### Transport and verification boundaries
+
+- **`stream-json` headless mode**: Cannot route interactive approvals through Paseo (use ACP for `paseo permit`); image inputs stay text summaries; interrupt sends `SIGINT`, escalating to `SIGKILL` after 3 seconds.
+- **Model catalogue cache**: Cached for 5 minutes per launch/cwd; account model changes can lag up to 5 minutes.
+- **Frontend UI boundary**: Automated checks verify real daemons, 3 Paseo SDK versions, and byte-level simulation of Paseo `0.18.1` delta projection and `collapseTurns`, but do **not** run pixel-level regression inside the Paseo iOS/Web client UI.
 
 ## Troubleshooting
 

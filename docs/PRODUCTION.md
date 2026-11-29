@@ -183,17 +183,15 @@ Scenario suite (same host): quick answer 13 s, news search 25 s, file write 32 s
 reading 18 s, multi-turn recall 32 s, image 66 s, long four-file task 24 s with 0 MB RSS
 growth, and the second turn was rejected under the script's explicit one-turn limit.
 
-Linux (`swas`) passed 8/8 live checks with an isolated Paseo 0.17.6 daemon and Doubao CLI
-2.38.4. These covered ACP news with a disclaimer, file tools, reload and resume, approvals,
-cancellation and follow-up, vision, and `/compact`, plus a `stream-json` smoke test and cleanup.
-Follow-up tests used direct ACP and Paseo 0.18.1. They verified structured questions, multiple
-images and mixed attachments, and generated-file delivery via text paths.
+Linux (`swas`) passed the full **309/309** live CLI suite (`npm run test:live`) and 8/8
+isolated-daemon checks (news with disclaimer, file tools, reload/resume, approvals, cancellation,
+vision, `/compact`, and `stream-json` smoke), plus Paseo 0.18.1 checks for structured questions,
+multi-image/mixed attachments, and generated-file delivery via text paths.
 
-On macOS (`menglingyu`, Paseo 0.18.1, Doubao CLI 2.38.4), live checks exercised slash
-commands, cloud skills, stdio MCP with HTTP filtering, four pages of session listing, and four
-model families. The deployed build failed a replay check. Rebuilding `970c145` in isolation
-and replaying the same native session verified both wrapper removal and multi-block merging.
-These are prior live checks. See [Testing](TESTING.md) for current local validation.
+macOS (`menglingyu`, Paseo 0.18.1, Doubao CLI 2.38.4) verified slash commands, cloud skills,
+stdio MCP with HTTP/SSE filtering, paginated session listing, four model families, and live
+`history: "replay"` with system-prompt wrapper stripping and multi-block merging. See
+[Testing](TESTING.md) for current unit, coverage, and SDK matrix figures.
 
 ## Upgrade and rollback
 
@@ -203,17 +201,27 @@ plugin directory before `paseo plugin reload doubao-cli-paseo`. This keeps `dist
 for any launcher that uses the compiled entry point. To roll back, select the previous ref,
 rebuild it and reload. Existing agents keep their native IDs as long as Doubao accepts them.
 
-## Known limitations
+## Boundaries and limitations
 
-- Doubao CLI 2.38.4 emits text content blocks over ACP. Generated images, file
-  deliveries, and business-card results can arrive as text, links, or paths. Tool
-  calls can show a diff if the CLI supplies one.
-- Doubao's ACP `availableModes` lists `default`, `plan`, and `bypass_permissions`.
-  The CLI's standalone `auto` permission mode is unavailable via ACP. The CLI also lacks ACP
-  `usage_update`, mid-turn steering, revert/archive, and HTTP/SSE MCP support.
-- A single model request that grows too large can be killed by the CLI service around 90–100 s.
-  Split big analyses into smaller prompts.
-- `stream-json` headless approval modes are advisory. ACP carries the CLI's interactive
-  permission requests (see Security).
-- The catalogue is cached for 5 minutes; account model changes can lag.
-- In `stream-json`, interrupt sends `SIGINT`, then `SIGKILL` after 3 seconds.
+### Upstream Doubao CLI 2.38.4 boundaries
+
+- **Text-only ACP output**: Doubao CLI 2.38.4 emits only `text` content blocks over ACP (54 of 85
+  internal `BLOCK_*` types are unmapped upstream). Generated images, file deliveries, and
+  business-card results arrive as text, links, or paths rather than native output attachments; tool
+  cards show a diff only when the CLI supplies one.
+- **Permission modes**: ACP `availableModes` exposes `default`, `plan`, and `bypass_permissions`
+  only; standalone CLI `auto` mode is unavailable via ACP.
+- **Missing ACP RPCs and remote MCP**: `usage_update`, mid-turn `prompt.steer` (`-32901 busy`),
+  `session/revert`, `session/archive`, HTTP/SSE MCP (`mcpCapabilities: {}`), `planReview`, and
+  parallel sub-agent workflows are not exposed by CLI 2.38.4 over ACP.
+- **Cloud turn budget**: A single oversized model request can be terminated by the CLI service
+  around 90–100 s. Split large analyses into smaller prompts.
+
+### Operational and transport boundaries
+
+- **`stream-json` transport**: Headless approval modes are advisory (use ACP for interactive
+  `paseo permit` prompts); images remain text summaries; interrupt sends `SIGINT` then `SIGKILL`
+  after 3 seconds.
+- **Catalogue cache**: Model lists are cached for 5 minutes; account model changes can lag.
+- **Verification scope**: Automated checks cover real daemons, 3 Paseo SDK versions, and byte-level
+  simulation of Paseo 0.18.1 delta/turn-collapse behavior, not pixel-level Paseo UI testing.

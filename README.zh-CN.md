@@ -227,34 +227,36 @@ npm run scenarios # 日常任务、图片、长任务、并发上限
 
 完整矩阵和环境变量见 [docs/TESTING.md](docs/TESTING.md)。
 
-## 兼容性与状态
+## 能力现状与边界
 
-- Paseo 插件 SDK **0.15.0**、**0.17.6** 与 **0.18.1** 均已通过类型检查和单测。先前的 daemon E2E 与实机 ACP 已在 **0.17.4**、**0.17.6** 与 **0.18.1** 验证，覆盖 0.18.1 注入的 HTTP/SSE MCP 能力过滤。
-- 豆包 CLI：**2.38.4**（Linux 与 macOS 实网全链路验证）。
-- 测试包含 **304 个单测**（含 **90 个 ACP 用例**）和由 `DOUBAO_LIVE=1` 启用的 **5 个真实 CLI 用例**。0.15.0 SDK 缺少请求取消能力，对应单测会跳过。
-- 实网 ACP 深度验证（豆包 2.38.4 + Paseo 0.17.6）：双传输 daemon E2E、多轮联网搜新闻 + 15 次连续 `Bash` 审批（`paseo permit`）、真实 `elicitation/create` 单选表单回环、真实 64×64 PNG 颜色视觉识别（`prompt.image` 及临时文件/目录清理验证）、工作区 `resource_link` + `fs/read_text_file`、`command`/`skill` 分类、`systemPrompt` 注入、`installation.inspect` 版本探测、空闲回收后 `session/load` 透明热重载，以及实网 `session/cancel` 中断且零孤儿进程。
-- Linux（`swas`）用隔离的 Paseo 0.17.6 daemon 完成 **8/8** 项实测，覆盖新闻与免责声明、文件工具、
-  重载续聊、审批、中断、图片输入、`/compact` 和 `stream-json` 回退。随后通过直连 ACP 和 Paseo 0.18.1 验证了结构化提问、
-  多图和混合附件输入，以及生成文件以文本交付。
-- macOS（`menglingyu`，Paseo 0.18.1）验证了斜杠命令、云端 Skills、stdio MCP 与 HTTP 过滤、
-  四页会话列表和四个模型家族。旧部署产物回放失败，现场重编 `970c145` 后对同一真实会话复测，
-  确认系统提示头已剥离，多块正文已合并。
-- 场景（`stream-json`）：**8/8** 通过——快问快答、新闻搜索、写文件、读代码、多轮回忆、图片、长任务 + 并发探针。
-- Soak（`stream-json`）：**20 轮**，daemon RSS 平稳（峰值 166 MB，增长 0 MB），零残留进程，重启后仍能续聊。
-- 中断：真实图片任务中途停止，豆包进程清零，agent 回到 idle。
+本插件已针对 **豆包 CLI 2.38.4** 与 **Paseo SDK 0.15.0 / 0.17.6 / 0.18.1** 完成 Linux 与 macOS 双端实网验证，可用于日常主力工作流。
 
-### 已知限制
+### 已实现并验证（插件侧）
 
-- 豆包 CLI 2.38.4 在 ACP 上只发文本内容块。生成的图片、文件及业务卡片结果可以文本、链接或路径送达。
-  这些场景没有原生输出附件。CLI 返回 diff 时，工具卡可展示 diff。
-- 单个模型请求过大时，CLI 服务会在 90–100 秒左右杀掉整轮，请拆分提示词。
-- `stream-json` 无头模式无法通过 Paseo 做交互式权限审批。需要审批弹窗时使用 ACP（见“安全边界”）。
-- `stream-json` 中图片仍是文本摘要。ACP 会把图片物化为本地文件，供豆包原生 Read
-  工具以视觉方式读取。
-- 豆包 CLI 2.38.4 自身 ACP 服务端上限：`usage_update`（token/上下文指标）、`prompt.steer`（同会话并发 prompt 返回 `-32901 busy`）、`session/revert`/`archive` 以及 HTTP/SSE MCP（`mcpCapabilities: {}`）需等待上游 CLI 支持。
-- ACP 的 `availableModes` 只暴露 `default`、`plan` 和 `bypass_permissions`。独立 CLI 的 `auto` 审批模式在 ACP 中不可用。
-- 模型目录缓存 5 分钟，账号模型变更会有延迟。
-- `stream-json` 中断先发 `SIGINT`，3 秒后升级为 `SIGKILL`。
+| 维度 | 状态 | 说明 |
+| --- | --- | --- |
+| **流式展示与清洗** | 已验证 | 连续回复块（含免责声明）在实时流与 ACP `history: "replay"` 中合并为单条消息，适配 Paseo 回合折叠；偶发泄露的 `<interaction_ask>` 流式转为 Markdown 且保护代码块；`stream-json` 非前缀覆盖修订切换新消息 ID，避免重复拼接 |
+| **审批与交互提问** | 已验证（ACP） | `session/request_permission` → `paseo permit`（带实际命令/路径摘要）；`elicitation/create` 支持单选、含逗号选项多选、自由文本及 `:text` 自定义回答 |
+| **工具卡片与命令** | 已验证（ACP） | 支持 `shell`（泛化标题取命令首行、审批帧命令透传后续更新）、`read`、`write`（保留内容/diff）、`edit`、`search`（保留候选链接）、`fetch`（URL 准确归类）、`think`、`switch_mode`；支持 `plan` 更新、`command`/`skill` 分类与 `stdio` MCP 透传 |
+| **多模态与附件** | 已验证（ACP） | 通过 `prompt.image` 支持单图/多图真视觉识别（`0700`/`0600` 私有临时文件、写盘前准入校验、退出自动清理）；`resource_link` + `fs/read_text_file` 共享 64 KiB 累计预算；二进制附件安全降级；内置面向未来 CLI 版本的非文本 ACP 块降级渲染 |
+| **会话恢复与资源护栏** | 已验证（双传输） | ACP 与 `stream-json` 跨传输续聊（双向识别 `sessionId` / `doubaoSessionId`）；回放按条独立预算、优先保留近期内容并精准剥离 `[System instructions]`；回复与思考独立 4 MiB 预算、`stream-json` 跨工具整轮上限；全局默认 4 并发；可取消 5 秒磁盘探测；空闲回收 + 透明 `session/load`；POSIX 进程组零孤儿清理 |
+| **测试与质量水位** | 已验证 | **304** 个单测（含 **90** 个 ACP 用例）在 SDK `0.17.6`/`0.18.1` 全过（`0.15.0` 为 **303**，跳过 `request.cancel`）；V8 覆盖率 **97.06% 行 / 89.39% 分支 / 97.24% 函数**；Linux（`swas`）全量 live 套件 **309/309 通过**；Linux（`swas`）与 macOS（`menglingyu`，Paseo `0.18.1`）真机全链路验证通过，另含 `stream-json` 8/8 场景、20 轮 soak（峰值 166 MB、增长 0 MB）与任务中断实测 |
+
+### 豆包 CLI 2.38.4 上游边界（插件层无法绕过）
+
+| 边界项 | 当前表现 | 原因 |
+| --- | --- | --- |
+| **富媒体与业务卡片** | 生图、HTML/PDF 文件交付、行情/车次/门店卡片只能以文本、链接或路径送达，无原生输出附件或结构化卡片 | 豆包 CLI `2.38.4` 的 ACP 协议层只输出 `text` 内容块（内部 85 种 `BLOCK_*` 中有 54 种未映射给 ACP）。若上游未来输出非文本块，插件已具备降级渲染能力 |
+| **`auto` 审批模式** | ACP 下不可用，仅暴露 `default`、`plan`、`bypass_permissions` | 豆包 CLI `2.38.4` 的 ACP `availableModes` 未开放独立 CLI 的 `auto` 模式 |
+| **缺失的 ACP 协议能力** | 不支持 token/上下文用量条（`usage_update`）、回合中插话（`prompt.steer` 返回 `-32901 busy`）、`session/revert` 与 `session/archive` | 豆包 CLI `2.38.4` ACP 服务端尚未实现 |
+| **HTTP / SSE MCP** | 插件自动过滤，仅透传 `stdio` MCP 服务 | 豆包 CLI `2.38.4` 声明 `mcpCapabilities: {}` |
+| **云端与工作流上限** | 单个过大请求约 90–100 秒会被云端切断；`planReview` 与双子代理并发未在 ACP 打通 | 豆包云端服务与 CLI `2.38.4` 运行时限制，大分析请拆分提示词 |
+
+### 传输模式与验证范围边界
+
+- **`stream-json` 无头模式**：无法经 Paseo 拦截交互式审批（需要审批请使用 ACP）；图片附件仍以文本摘要传入；中断先发 `SIGINT`，3 秒后升级为 `SIGKILL`。
+- **模型目录缓存**：按启动参数与工作区缓存 5 分钟，账号侧模型变更存在最多 5 分钟延迟。
+- **前端 UI 回归边界**：自动化测试覆盖真实 daemon、三版 Paseo SDK 及字节级模拟 Paseo `0.18.1` 的 delta 投影与 `collapseTurns` 规则，但**不包含** Paseo iOS/Web 客户端界面的像素级自动化截图回归。
 
 ## 排错
 
