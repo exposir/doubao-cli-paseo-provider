@@ -539,7 +539,7 @@ export function mapAcpCommands(value: unknown): ProviderCommand[] {
 
 export function buildAcpToolItem(call: RpcObject, id: string): ToolItem {
   const callId = field(call, "toolCallId") ?? id;
-  const name = field(call, "title", "name") || "Tool";
+  let name = field(call, "title", "name")?.trim() || "Tool";
   const input = asRecord(call.rawInput);
   const rawOutput = asRecord(call.rawOutput);
   const locations = records(call.locations).flatMap((location) => {
@@ -564,15 +564,18 @@ export function buildAcpToolItem(call: RpcObject, id: string): ToolItem {
     ?? name.match(HTTP_URL)?.[0]?.replace(/[),.;。]+$/, "");
   const kind = toolKind(field(call, "kind"), name, input, url, filePath, Boolean(diff || unifiedDiff));
   const readPath = kind === "read" && !filePath ? field(call, "title") ?? "" : filePath;
-  const shellCommand = field(input, "command", "cmd") || name;
+  const shellCommand = field(input, "command", "cmd");
   const shellArgs = Array.isArray(input?.args)
     ? input.args.flatMap((value) => typeof value === "string" ? [value] : [])
     : [];
-  const command = shellArgs.length > 0 ? `${shellCommand} ${shellArgs.join(" ")}` : shellCommand;
+  const command = [shellCommand || name, ...shellArgs].join(" ");
 
   let detail: ProviderToolCallDetail;
   switch (kind) {
     case "shell":
+      if ((name === "Tool" || name === "继续处理任务") && shellCommand?.trim()) {
+        name = capText(command.trimStart().split(/[\r\n]/, 1)[0].trimEnd(), 60);
+      }
       detail = {
         type: kind, command, cwd: field(input, "cwd"), output,
         exitCode: numeric(rawOutput, "exitCode", "exit_code"),

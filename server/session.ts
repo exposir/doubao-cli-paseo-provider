@@ -29,6 +29,7 @@ import {
   createTurnState,
   extractTextMessageId,
   flushMessageSanitizer,
+  reservePreviousRevision,
   resetMessageBuffer,
   type TurnState,
 } from "./stream.js";
@@ -392,7 +393,7 @@ export class Session {
         return;
       }
 
-      if (state.truncated) {
+      if (state.turnTruncated) {
         warn(`assistant output truncated at ${this.limits.maxAssistantBytes} bytes (session ${this.id})`);
       }
 
@@ -636,7 +637,9 @@ export class Session {
       // Paseo applies these items as deltas. A replacement that is not an extension
       // must start a new item or the UI will append the whole replacement to the old text.
       this.assistantMessageSeq += 1;
+      reservePreviousRevision(state, this.lastEmittedBytes, this.limits.maxAssistantBytes);
     }
+    state.turnTruncated ||= state.truncated;
     this.lastEmittedVersion = state.version;
     this.lastEmittedBytes = state.byteLength;
     this.lastEmittedText = state.text;

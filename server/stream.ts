@@ -14,6 +14,8 @@ import { StringDecoder } from "node:string_decoder";
 import { truncateUtf8 } from "./limits.js";
 import { InteractionAskSanitizer, sanitizeAssistantText } from "./sanitize.js";
 
+const OUTPUT_TRUNCATED = "\n\n[output truncated]";
+
 export interface PermissionDenial {
   toolName?: string;
   toolUseId?: string;
@@ -34,10 +36,14 @@ export interface TurnState {
   text: string;
   /** Byte length of `text`, maintained incrementally so caps stay O(chunk). */
   byteLength: number;
+  /** Bytes charged for assistant items already closed in this turn. */
+  turnBytes: number;
   /** Monotonic revision bumped on every text change so flush detection is O(1) and exact. */
   version: number;
-  /** Set once the answer crossed the per-turn byte cap. */
+  /** The current item ends in a truncation marker. */
   truncated: boolean;
+  /** A truncation marker has already been published or committed. */
+  turnTruncated: boolean;
   /** Final answer reported by the `result` event. */
   finalText: string | null;
   error: string | null;
@@ -66,8 +72,10 @@ export function createTurnState(): TurnState {
     sanitizer: new InteractionAskSanitizer(),
     text: "",
     byteLength: 0,
+    turnBytes: 0,
     version: 0,
     truncated: false,
+    turnTruncated: false,
     finalText: null,
     error: null,
     errorCode: null,
@@ -79,6 +87,8 @@ export function createTurnState(): TurnState {
 
 /** Reset the active assistant text buffer when a new message begins after a tool boundary. */
 export function resetMessageBuffer(state: TurnState, messageId: string | null): void {
+  state.turnBytes += state.byteLength;
+  state.turnTruncated ||= state.truncated;
   state.messageId = messageId;
   state.committedText = "";
   state.blockText = "";
@@ -86,6 +96,17 @@ export function resetMessageBuffer(state: TurnState, messageId: string | null): 
   state.text = "";
   state.byteLength = 0;
   state.truncated = false;
+}
+
+/** A replacement gets a new timeline ID, so the old visible text still counts. */
+export function reservePreviousRevision(state: TurnState, bytes: number, maxBytes: number): void {
+  state.turnBytes += bytes;
+  const remaining = Math.max(0, maxBytes - state.turnBytes);
+  if (maxBytes <= 0 || state.byteLength <= remaining) return;
+  const text = state.truncated ? state.text.slice(0, -OUTPUT_TRUNCATED.length) : state.text;
+  state.text = truncateUtf8(text, remaining) + OUTPUT_TRUNCATED;
+  state.byteLength = remaining;
+  state.truncated = true;
 }
 
 /** Flush any buffered partial `<interaction_ask>` tail before finalizing a block or turn. */
@@ -228,6 +249,7 @@ export function applyStreamEvent(
 
   switch (record.type) {
     case "stream_event": {
+      if (state.truncated || state.turnTruncated) return "none";
       const inner = asRecord(record.event);
       if (!inner || inner.type !== "content_block_delta") break;
       const delta = asRecord(inner.delta);
@@ -247,6 +269,7 @@ export function applyStreamEvent(
     }
 
     case "assistant": {
+      if (state.turnTruncated) return "none";
       const message = asRecord(record.message);
       if (!message) break;
       const rawText = textFromContent(message.content);
@@ -303,15 +326,15 @@ function blockSeparator(previous: string, next: string): string {
 }
 
 function appendText(state: TurnState, text: string, maxBytes: number): boolean {
-  if (state.truncated || text.length === 0) return false;
+  if (state.truncated || state.turnTruncated || text.length === 0) return false;
 
   const bytes = Buffer.byteLength(text);
-  if (maxBytes > 0 && state.byteLength + bytes > maxBytes) {
-    const remaining = Math.max(0, maxBytes - state.byteLength);
-    const prefix = remaining > 0 ? truncateUtf8(text, remaining) : "";
-    state.text += `${prefix}\n\n[output truncated]`;
+  const segmentBudget = Math.max(0, maxBytes - state.turnBytes);
+  if (maxBytes > 0 && state.byteLength + bytes > segmentBudget) {
+    const remaining = segmentBudget - state.byteLength;
+    state.text += truncateUtf8(text, remaining) + OUTPUT_TRUNCATED;
     state.truncated = true;
-    state.byteLength = maxBytes;
+    state.byteLength = segmentBudget;
     state.version += 1;
     return true;
   }
@@ -323,12 +346,14 @@ function appendText(state: TurnState, text: string, maxBytes: number): boolean {
 }
 
 function replaceText(state: TurnState, text: string, maxBytes: number): boolean {
+  if (state.turnTruncated) return false;
   const bytes = Buffer.byteLength(text);
-  if (maxBytes > 0 && bytes > maxBytes) {
-    const next = `${truncateUtf8(text, maxBytes)}\n\n[output truncated]`;
+  const segmentBudget = Math.max(0, maxBytes - state.turnBytes);
+  if (maxBytes > 0 && bytes > segmentBudget) {
+    const next = truncateUtf8(text, segmentBudget) + OUTPUT_TRUNCATED;
     if (state.text === next && state.truncated) return false;
     state.text = next;
-    state.byteLength = maxBytes;
+    state.byteLength = segmentBudget;
     state.truncated = true;
     state.version += 1;
     return true;

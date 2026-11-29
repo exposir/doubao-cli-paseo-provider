@@ -338,7 +338,7 @@ test("a shorter authoritative replacement after streamed deltas is still emitted
   assert.equal(messages.at(-1)?.text, "short final");
 });
 
-test("a non-prefix assistant revision starts a new Paseo item instead of appending abcXYZ", async () => {
+test("a non-prefix assistant revision starts a new Paseo item and charges the old text", async (t) => {
   const cli = fakeCli(
     [
       `printf '%s\\n' '{"type":"system","session_id":"sess-1"}'`,
@@ -348,15 +348,17 @@ test("a non-prefix assistant revision starts a new Paseo item instead of appendi
       `printf '%s\\n' '{"type":"result","subtype":"success","is_error":false,"message_id":"same-message","result":{"type":"text","content":"XYZ"}}'`,
     ].join("\n"),
   );
-  const events: ProviderEvent[] = [];
-  const session = createSession(cli, cli.dir, events);
+  t.after(() => rmSync(cli.dir, { recursive: true, force: true }));
+  for (const [maxAssistantBytes, expected] of [[6, "XYZ"], [5, "XY\n\n[output truncated]"]] as const) {
+    const events: ProviderEvent[] = [];
+    const session = createSession(cli, cli.dir, events, { limits: { maxAssistantBytes } });
+    await session.prompt(prompt());
 
-  await session.prompt(prompt());
-
-  const messages = assistantMessages(events);
-  assert.deepEqual(messages.map(({ text }) => text), ["abc", "XYZ"]);
-  assert.notEqual(messages[0]?.id, messages[1]?.id);
-  assert.equal(projectPaseoCollapsedAssistant(events), "XYZ");
+    const messages = assistantMessages(events);
+    assert.deepEqual(messages.map(({ text }) => text), ["abc", expected]);
+    assert.notEqual(messages[0]?.id, messages[1]?.id);
+    assert.equal(projectPaseoCollapsedAssistant(events), expected);
+  }
 });
 
 test("multi-message turns with tool calls emit distinct assistant items in order", async () => {
@@ -825,6 +827,41 @@ test("assistant output is capped and marked", async () => {
   assert.ok(
     events.some((event) => event.type === "session.turn" && event.state === "completed"),
   );
+});
+
+test("stream-json shares one UTF-8 output budget across tool boundaries", async (t) => {
+  function delta(id: string, text: string) {
+    return {
+      type: "stream_event", message_id: id,
+      event: { type: "content_block_delta", delta: { type: "text_delta", text } },
+    };
+  }
+  function tool(id: string) {
+    return [
+      { type: "assistant", message: { content: [{ type: "tool_use", id, name: "Read" }] } },
+      { type: "user", message: { content: [{ type: "tool_result", tool_use_id: id, content: "ok" }] } },
+    ];
+  }
+  const cli = fakeCli([
+    delta("m1", "abcd"), ...tool("t1"),
+    delta("m2", "efg"), ...tool("t2"),
+    delta("m3", "界界"), ...tool("t3"),
+    delta("m4", "more"),
+    { type: "assistant", message: { id: "m4", content: [{ type: "text", text: "more" }] } },
+    { type: "result", subtype: "success", result: "final snapshot" },
+  ].map((event) => `printf '%s\\n' '${JSON.stringify(event)}'`).join("\n"));
+  t.after(() => rmSync(cli.dir, { recursive: true, force: true }));
+  const events: ProviderEvent[] = [];
+  const session = createSession(cli, cli.dir, events, { limits: { maxAssistantBytes: 11 } });
+
+  await session.prompt(prompt());
+
+  const messages = assistantMessages(events);
+  assert.deepEqual(messages.map(({ text }) => text), ["abcd", "efg", "界\n\n[output truncated]"]);
+  assert.equal(new Set(messages.map(({ id }) => id)).size, 3);
+  assert.equal(events.filter((event) => event.type === "timeline.item"
+    && event.item.type === "tool_call" && event.item.status === "completed").length, 3);
+  assert.ok(events.some((event) => event.type === "session.turn" && event.state === "completed"));
 });
 
 test("tool calls become timeline items with running and completed states", async () => {

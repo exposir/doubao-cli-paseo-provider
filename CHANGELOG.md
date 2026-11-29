@@ -6,7 +6,7 @@
 
 - Self-owned Doubao-native ACP v1 driver (`DOUBAO_PASEO_TRANSPORT=acp` or
   `createDoubaoProvider({ transport: "acp" })`), zero extra runtime dependencies, compatible
-  with both Paseo **0.15.0** and **0.17.6**:
+  with Paseo **0.15.0**, **0.17.6**, and **0.18.1**:
   - Bidirectional NDJSON JSON-RPC 2.0 over stdio (`server/acp-protocol.ts`,
     `server/acp-runtime.ts`, `server/acp-session.ts`, `server/acp-timeline.ts`,
     `server/acp.ts`) with early `available_commands_update` buffering during `session/new`.
@@ -21,6 +21,8 @@
     `session/list`, `request.cancel`, idle runtime reclamation (`DOUBAO_PASEO_IDLE_MS`) with
     transparent `session/load` hot reload, and graceful `session/cancel` escalation.
 - Provider `docsUrl` and `installation.inspect` (`doubao --version`) across both transports.
+- ACP has a text fallback for resource, image, and audio chunks. It renders available
+  text and links and uses short placeholders for audio and images without a URI.
 - Tool calls are rendered as Paseo cards (`shell`, `read`, `write`, `edit`, `search`, `fetch`,
   `think`, `switch_mode`) with running/completed/failed states and sub-agent `thread_id` scoping.
 - A dismissible warning at `stream-json` session start explains that headless Doubao cannot
@@ -38,19 +40,42 @@
 - `stream-json` now parses real Doubao CLI error payloads (`errors[]`, `error.code`,
   `permission_denials`, `log_id`), preserves persisted session IDs on `exit 4`
   (`login_required`), bounds NDJSON lines at 16 MiB (`STREAM_LINE_TOO_LARGE`), tracks text
-  flushes with a monotonic version counter, splits multi-message replies by `message_id`,
+  flushes with a monotonic version counter,
   and preserves `ProviderTextAttachment` titles and `externalResource` headers.
+- Consecutive reply blocks share one timeline item in both live transports and in ACP
+  replay. This keeps the main reply and any trailing disclaimer visible when Paseo
+  collapses a turn. Non-prefix `stream-json` revisions use a new item ID to avoid
+  appending a replacement to the old reply.
+- Streamed `<interaction_ask>` tags render as Markdown. The sanitizer preserves fenced,
+  inline and indented code, handles closing-tag literals inside JSON strings, and
+  only appends to text it has already emitted.
+- Publish ACP `session.ready` after releasing the session lock so a prompt sent on readiness
+  can start immediately.
+- ACP tracks separate reply and reasoning byte budgets. Replay budgets each item separately
+  and favors recent text under its total cap. It strips the exact internal system prompt wrapper
+  from replayed user text. `stream-json` now enforces one reply budget across tool boundaries
+  and visible revisions.
+- ACP multi-select questions preserve commas inside known option labels and reject unknown
+  selections for questions that disallow free text.
+- Disk probes in either transport can be canceled. A five-second timeout logs a warning
+  and lets the turn proceed. A confirmed low-disk result still raises `DISK_LOW`.
+- Both transports read either native session-ID field so an existing conversation can resume
+  after switching transport. Process failures preserve the ID. A confirmed session-not-found
+  clears a stale ID.
+- The concurrency cap defaults to four active turns across all connections and both transports.
+- ACP cards recognize fetch URLs without mistaking a domain or path for an edit command,
+  retain search results and file creation content or diffs, and preserve tool metadata
+  from approval frames across subsequent updates. Generic shell titles use a short
+  summary of the command.
+- ACP checks the wrapped prompt and image path budget before writing any image attachment.
+  It checks the actual prompt again before sending it.
 - Removed prompt-mutating safety note injection and non-functional `-p` slash commands.
 - Process-group teardown (`detached: true`, `-pid` kill) and live-owner orphan reaping work
   on both Linux (`/proc`) and macOS (`ps -axww -E`), and empty model-list probes are no longer
   pinned in the TTL cache.
 - Turns killed by a signal now fail with `SIGNAL_<name>` and the stderr tail instead of
   the opaque `EXIT_null`.
-- A signal, timeout or stall drops the persisted native session id, so the next turn
-  starts a clean Doubao session instead of resuming a locked one.
-- The concurrency cap is global across all connections and both transports.
 - `npm test` cleans `dist` first, so deleted tests cannot run from stale build output.
-- A non-zero CLI exit (other than `login_required`) also drops the native session id.
 - Prompts are checked against the CLI's 262,144 code point limit, not only the byte cap.
 - Tool output is capped at 64 KiB per card so a huge command cannot bloat the daemon.
 

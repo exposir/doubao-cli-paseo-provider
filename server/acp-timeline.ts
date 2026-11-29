@@ -174,8 +174,7 @@ export class AcpTimeline {
   }
 
   private append(kind: TextKind, update: Update): void {
-    const content = asRecord(update.content);
-    const chunk = content?.type === "text" ? field(content, "text") : undefined;
+    const chunk = chunkText(asRecord(update.content));
     if (!chunk) return;
     const messageId = field(update, "messageId", "message_id");
     let separator = "";
@@ -200,8 +199,7 @@ export class AcpTimeline {
       }
     }
 
-    const user = kind === "user_message";
-    if (user ? this.userTruncated : this.assistantTruncated) return;
+    if (this.isTruncated(kind)) return;
     this.text ??= {
       kind,
       messageId,
@@ -223,7 +221,7 @@ export class AcpTimeline {
     if (!piece) return;
     const user = kind === "user_message";
     const reasoning = kind === "reasoning";
-    if (user ? this.userTruncated : reasoning ? this.reasoningTruncated : this.assistantTruncated) return;
+    if (this.isTruncated(kind)) return;
     const max = user ? this.maxUserBytes : this.maxAssistantBytes;
     const used = user ? this.userBytes : reasoning ? this.reasoningBytes : this.assistantBytes;
     const bytes = Buffer.byteLength(piece);
@@ -242,6 +240,11 @@ export class AcpTimeline {
     this.text.value += text;
     this.version += 1;
     this.flushTimer ??= setTimeout(() => this.flush(), TEXT_FLUSH_MS);
+  }
+
+  private isTruncated(kind: TextKind): boolean {
+    if (kind === "user_message") return this.userTruncated;
+    return kind === "reasoning" ? this.reasoningTruncated : this.assistantTruncated;
   }
 
   private stripReplayUserPrefix(kind: TextKind, piece: string): string {
@@ -297,6 +300,26 @@ export class AcpTimeline {
       this.replayTextBytes -= timelineTextBytes(this.replayBuffer[oldest]);
       this.replayBuffer.splice(oldest, 1);
     }
+  }
+}
+
+function chunkText(content: Update | undefined): string | undefined {
+  const uri = field(content, "uri");
+  const mimeType = field(content, "mimeType");
+  switch (content?.type) {
+    case "text":
+      return field(content, "text");
+    case "resource_link":
+      return uri ? `[${field(content, "name") || uri}](${uri})` : undefined;
+    case "resource": {
+      const resource = asRecord(content.resource);
+      return field(resource, "text") || field(resource, "uri");
+    }
+    case "image":
+      if (uri) return `![image](${uri})`;
+      return mimeType ? `[image (${mimeType})]` : "[image]";
+    case "audio":
+      return mimeType ? `[audio (${mimeType})]` : "[audio]";
   }
 }
 

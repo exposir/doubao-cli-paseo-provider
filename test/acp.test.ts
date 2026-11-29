@@ -826,6 +826,18 @@ test("ACP write cards show creation text or diff within the UTF-8 output ceiling
   assert.ok(!text.content?.includes("�"));
 });
 
+test("ACP shell cards summarize generic titles and keep the full command", () => {
+  const command = "  printf " + "x".repeat(80) + "\necho second line";
+  for (const title of [undefined, "  ", "Tool", "继续处理任务"]) {
+    const card = buildAcpToolItem({ title, rawInput: { command } }, "shell");
+    assert.equal(card.name, "printf " + "x".repeat(50) + "...");
+    assert.equal(card.detail.type, "shell");
+    assert.equal(card.detail.command, command);
+  }
+  assert.equal(buildAcpToolItem({ title: "Run build", rawInput: { command } }, "named").name, "Run build");
+  assert.equal(buildAcpToolItem({ title: "继续处理任务", kind: "execute" }, "no-command").name, "继续处理任务");
+});
+
 test("ACP timeline closes running tools correctly and preserves an earlier diff during content updates", () => {
   type TimelineItem = Extract<ProviderEvent, { type: "timeline.item" }>["item"];
   const events: TimelineItem[] = [];
@@ -1792,6 +1804,39 @@ test("ACP rejects invalid or low-disk image prompts without leaving materialized
   }
 });
 
+test("ACP validates the wrapped prompt and image path lengths before allocating image files", async (t) => {
+  const systemPrompt = "Follow workspace rules.";
+  const preview = "Inspect this image\n\n[Attached image (image/png)]";
+  const header = `[System instructions]\n${systemPrompt}\n\n[User message]\n`;
+  const maxPromptBytes = Buffer.byteLength(header + preview) + 20;
+  const a = await attach(fixture(t), { limits: { maxPromptBytes } });
+  await a.open("s", { config: { systemPrompt } });
+
+  const mkdtemp = t.mock.method(fs, "mkdtempSync");
+  const writeFile = t.mock.method(fs, "writeFileSync");
+  syncBuiltinESMExports();
+  try {
+    await a.connection.send({
+      type: "session.prompt", sessionId: "s", prompt: {
+        clientMessageId: "image", delivery: "auto", input: { type: "message", content: [
+          { type: "text", text: "Inspect this image" },
+          { type: "image", mimeType: "image/png", data: "TQ==" },
+        ] },
+      },
+    });
+    const { result } = await a.event("session.prompt_result");
+    assert.equal(result.type, "failed");
+    assert.equal(result.error.code, "PROMPT_TOO_LARGE");
+    assert.equal(mkdtemp.mock.callCount(), 0);
+    assert.equal(writeFile.mock.callCount(), 0);
+    assert.ok(!methods(a.wire()).includes("session/prompt"));
+  } finally {
+    mkdtemp.mock.restore();
+    writeFile.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
 test("ACP close succeeds and warns if the image directory cannot be removed", async (t) => {
   const a = await attach(fixture(t));
   await a.open();
@@ -2639,6 +2684,47 @@ test("AcpTimeline coalesces contiguous multi-block assistant replies while split
     )),
     ["user_message:q1", "user_message:q2", "assistant_message:checking", "tool_call", "assistant_message:result\n\n> AI"],
   );
+});
+
+test("AcpTimeline projects non-text chunks to readable text without exposing attachment bytes", () => {
+  const items: ProviderTimelineItem[] = [];
+  const timeline = new AcpTimeline("fallback", 4096, 1024, (item) => items.push(item));
+  const contents = [
+    { type: "text", text: "Original text" },
+    { type: "resource_link", uri: "file:///report.html", name: "Report" },
+    { type: "resource_link", uri: "https://example.test" },
+    { type: "resource", resource: { uri: "file:///notes", text: "Embedded notes" } },
+    { type: "resource", resource: { uri: "file:///binary", blob: "PRIVATE", mimeType: "application/pdf" } },
+    { type: "image", uri: "https://example.test/image.png" },
+    { type: "image", data: "PRIVATE", mimeType: "image/png" },
+    { type: "image" },
+    { type: "audio", data: "PRIVATE", mimeType: "audio/wav" },
+    { type: "audio" },
+    { type: "resource_link" },
+    { type: "unknown", data: "PRIVATE" },
+  ];
+  for (const [index, content] of contents.entries()) {
+    timeline.update({ sessionUpdate: "agent_message_chunk", messageId: `block-${index}`, content });
+  }
+  timeline.finish();
+  assert.equal(items.length, 1);
+  assert.equal(items[0].type, "assistant_message");
+  assert.equal(items[0].text, [
+    "Original text", "[Report](file:///report.html)", "[https://example.test](https://example.test)",
+    "Embedded notes", "file:///binary", "![image](https://example.test/image.png)",
+    "[image (image/png)]", "[image]", "[audio (audio/wav)]", "[audio]",
+  ].join("\n\n"));
+});
+
+test("AcpTimeline still shows reasoning when its assistant budget is exhausted", () => {
+  const items: ProviderTimelineItem[] = [];
+  const timeline = new AcpTimeline("separate", 4, 1024, (item) => items.push(item));
+  timeline.update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "over limit" } });
+  timeline.update({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "plan" } });
+  timeline.finish();
+  assert.deepEqual(items.map((item) => [item.type, "text" in item ? item.text : undefined]), [
+    ["assistant_message", "over\n[truncated]"], ["reasoning", "plan"],
+  ]);
 });
 
 test("AcpTimeline replay budgets each message and retains the newest conversation under its total cap", () => {

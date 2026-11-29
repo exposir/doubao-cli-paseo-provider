@@ -5,47 +5,80 @@ Four layers, cheapest first. Each layer is independently runnable.
 | Layer | Command | Needs CLI | Needs login | Model calls |
 | --- | --- | --- | --- | --- |
 | Unit | `npm test` | no | no | 0 |
-| Live CLI | `npm run test:live` | yes | yes | 3 turns |
+| Live CLI | `npm run test:live` | yes | yes | 3 turns + 2 CLI probes |
 | Daemon E2E | `npm run e2e` | yes | yes | 2 text turns |
 | Drawing E2E | `npm run e2e:draw` | yes | yes | 2 image turns + 1 text turn |
 
 ## Unit
 
-`npm test` compiles with `tsc` and runs `node --test` over `dist/test/`. It runs
-272 unit tests, including 82 ACP tests, and skips five live tests by default.
-The same suite runs with the Paseo 0.15.0, 0.17.6, and 0.18.1 plugin SDKs. ACP launch wrapping
-and request cancellation are exercised when the SDK advertises those capabilities.
+`npm test` cleans `dist/`, compiles with `tsc`, and runs `node --test` over `dist/test/`.
+There are 304 unit tests, including 90 ACP tests, and five live tests skipped by default.
+Launch wrapping and request cancellation are exercised when the SDK advertises them.
 
 | File | Covers |
 | --- | --- |
-| `stream.test.ts` | NDJSON framing, split UTF-8, assistant/result precedence, error results, and cloud `result.log_id` extraction |
+| `stream.test.ts` | NDJSON framing, split UTF-8, deltas and snapshots, byte caps, error results, and cloud `result.log_id` extraction |
+| `sanitize.test.ts` | Leaked question markup, quoted closing tags, fence/inline/indented code protection, and monotonic output across 128 UTF-8 byte splits |
 | `catalog.test.ts` | model-list mapping, per-model effort levels, duplicate ids, malformed entries, cache keys, TTL/force, single-flight probing, failure fallback |
-| `sessions.test.ts` | `--list` payload mapping, malformed rows, persisted native session ids |
+| `sessions.test.ts` | `--list` payload mapping, malformed rows, and both transports' persisted native ID fields |
 | `args.test.ts` | CLI argument order for fresh and resumed turns |
 | `prompt.test.ts` | text, image, uploaded file, GitHub and forge PR/issue formatting, review comments, unknown attachment types |
 | `errors.test.ts` | stderr cleanup, truncation boundaries, error codes |
-| `session.test.ts` | stream-json state machine, resumed IDs, bounded pipe drain and slot release, prompt and turn limits, interrupts, environment overrides, result errors, and `log_id` |
+| `session.test.ts` | stream-json lifecycle, cross-transport resume, multi-block merging, non-prefix revisions via Paseo delta and turn-collapse simulation, whole-turn UTF-8 budget across tools, bounded pipe drain, interrupts, prompt limits, result errors and `log_id` |
 | `provider.test.ts` | registration, version/launch validation, capability negotiation, catalogue and session-list dispatch, unknown sessions (prompt/configure/close), unnegotiated requests, idempotent close, cache keys, concurrency cap and slot release, catalogue failure fallback, session-list limit clamping |
 | `cli.test.ts` | last-protocol-line extraction, auth and version probes, diagnostics, process-group cleanup |
-| `limits.test.ts` | limit merging, invalid-value fallback, UTF-8-safe truncation, byte-bounded buffers |
+| `limits.test.ts` | default concurrency and overrides, invalid-value fallback, disk floor, probe timeout and cancellation, UTF-8-safe truncation and bounded buffers |
 | `tools.test.ts` | tool_use/tool_result extraction, shell/read/edit/search mapping, failed calls, thread_id scoping |
-| `acp.test.ts` | Native ACP v1 mapping and bidirectional JSON-RPC over real stdio to a fake CLI, including `prompt.image` materialization and cleanup, `elicitation/create` questions, `fs/read_text_file` callbacks and cumulative resource-link budgets, command/skill kinds, `systemPrompt` injection, `installation.inspect`, early commands, load/replay and fallback, permissions, watchdogs, graceful cancellation, POSIX group kill, idle reclaim, hot resume, stderr, shared turn cap, prompt/output/disk guards, config, MCP, launch wrapping, auth, catalog and listing |
+| `acp.test.ts` | ACP v1 over stdio to a fake CLI. Covers readiness, slashes and skills, config, MCP, auth, catalog, listing, launch wrapping, idle reload, cancellation and process cleanup. Verifies prompt checks before image writes, attachment budgets, question choices with commas, approvals and tool-card metadata, replay budgets and system-header removal, independent text budgets and non-text chunk fallbacks |
 | `reaper.test.ts` | Marker ownership, orphan cleanup and process-group termination |
 | `performance.test.ts` | 20k delta reduction stays linear, and the byte cap does not rescan the answer |
 
 No network, no CLI, safe for CI.
 
+### Coverage and SDK matrix
+
+Run the full V8 coverage check after `npm test` compiles the sources:
+
+```bash
+DOUBAO_LIVE=0 node --test --experimental-test-coverage \
+  --test-coverage-include='dist/server/*.js' \
+  --test-coverage-lines=97 --test-coverage-branches=88 dist/test/*.test.js
+```
+
+On Node 22.23.5 this measured **97.06% lines, 89.39% branches, and 97.24% functions**
+across the compiled server modules. The coverage run passed 304 tests and skipped five live tests.
+
+For each SDK version, use a fresh temporary copy of the source tree (e.g., `/tmp/doubao-sdk-check-*`).
+From inside that copy, set `version` to the SDK version and run:
+
+```bash
+npm ci
+npm install --no-save --package-lock=false --no-audit --no-fund "@getpaseo/plugin@$version"
+node -p "require('./node_modules/@getpaseo/plugin/package.json').version"
+npm run typecheck && DOUBAO_LIVE=0 npm test
+```
+
+Use a per-copy temporary directory for test fixtures and remove the copy once the check finishes.
+Each matrix run discovered 309 tests and passed type checking.
+
+| `@getpaseo/plugin` | Passed | Failed | Skipped |
+| --- | ---: | ---: | ---: |
+| 0.15.0 | 303 | 0 | 6 |
+| 0.17.6 | 304 | 0 | 5 |
+| 0.18.1 | 304 | 0 | 5 |
+
+All three skip five live tests. SDK 0.15.0 also skips the `request.cancel` test.
+
 ## Performance
 
-The guards sit on the hot path, so each check is O(chunk), never O(answer):
+The byte and timer checks run on the hot path:
 
 - byte length is tracked incrementally; the cap check never re-scans accumulated text;
 - timeline updates are coalesced on an 80 ms tick. The stream-json reducer also uses a
   256-byte growth floor and a 500 ms idle ceiling;
 - the stall watchdog uses `timer.refresh()` instead of allocating a timer per chunk;
 - stderr is byte-bounded as it is appended;
-- comparing the accumulated answer (O(n)) was removed from the per-token path in favour of
-  comparing byte counters.
+- the prefix check for a replacement runs when publishing a timeline update.
 
 `test/performance.test.ts` reduces 20,000 deltas (320 KB) in ~30 ms on the development host, and
 the capped variant in ~15 ms. A 2,000-delta burst produces fewer than 32 timeline updates.
@@ -131,7 +164,7 @@ explicit assertion:
 | code reading | the answer references the function's purpose |
 | multi-turn | the secret from turn one is recalled in turn two |
 | image | a valid PNG of at least 512×512 |
-| concurrency cap | a second turn is rejected while the long task runs |
+| concurrency cap | with an explicit one-turn limit, a second turn is rejected while the long task runs |
 | long task | four files exist, `DONE` is reported, daemon RSS growth ≤ 150 MB |
 
 The long task is capped at ten minutes. The suite costs seven model calls plus one image.
@@ -165,6 +198,6 @@ agent is back to `idle`. Costs one partial image generation.
 
 ## Cost and time
 
-The unit suite takes about 17 seconds on the development host. The live provider test takes
-~5–10s and one short completion. The drawing flow takes roughly 1.5–3 minutes because it
+The unit suite takes about 22–28 seconds on the development host. The live provider
+checks make three short completions. The drawing flow takes roughly 1.5–3 minutes because it
 generates two images.

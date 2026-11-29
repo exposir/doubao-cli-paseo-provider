@@ -119,16 +119,18 @@ the host's disk with it.
 
 | Limit | Default | When hit |
 | --- | --- | --- |
-| `maxConcurrentTurns` | 2 | shared across both transports and all connections. Extra prompts fail with `TOO_MANY_TURNS` |
+| `maxConcurrentTurns` | 4 | active turns across both transports and all connections. Extra prompts fail with `TOO_MANY_TURNS` |
 | `maxTurnMs` | 30 min | turn stops with `TURN_TIMEOUT` |
 | `stallTimeoutMs` | 10 min | silent turn stops with `TURN_STALLED` (strictly above Doubao's 5 min tool wait). ACP pauses this timer while approval is pending |
 | `idleRuntimeMs` (ACP) | 5 min | idle CLI process exits. The session reconnects on the next prompt or configuration change |
-| `maxAssistantBytes` | 4 MiB | output is cut at a UTF-8 boundary and marked. ACP counts replies and reasoning together |
+| `maxAssistantBytes` | 4 MiB | assistant text is capped across the whole turn, including across tool calls. ACP gives reasoning a separate budget of the same size. Truncation respects UTF-8 boundaries and adds a marker |
 | `maxStderrBytes` | 64 KiB | error detail is cut and marked |
 | `maxPromptBytes` | 1 MiB / 262,144 code points | rejected with `PROMPT_TOO_LARGE` |
 | `minFreeDiskBytes` | 512 MiB | refused with `DISK_LOW` |
 
 Tool card output is capped at 64 KiB per call, so a chatty command cannot bloat the daemon.
+Both transports can cancel the wait for the disk probe. If `statfs` takes longer than five
+seconds, the provider logs a warning and continues the turn.
 
 Tune without rebuilding:
 
@@ -154,7 +156,7 @@ export DOUBAO_PASEO_MIN_FREE_DISK_MB=1024
 Set `DOUBAO_PASEO_TRANSPORT=acp` in the daemon environment (or use
 `createDoubaoProvider({ transport: "acp" })` when embedding the provider) to use the self-owned
 Doubao-native ACP v1 driver. It speaks JSON-RPC 2.0 directly to `doubao acp serve` (2.38.4)
-with zero extra runtime dependencies and supports both Paseo **0.15.0** and **0.17.6**. Launch
+with zero extra runtime dependencies and supports Paseo **0.15.0**, **0.17.6**, and **0.18.1**. Launch
 wrapping is available when the host offers `session.launch_wrap`.
 
 ```bash
@@ -180,8 +182,9 @@ paseo permit allow <agent-id>
   include bounded stderr.
 - The negotiated `prompt.image` capability turns image attachments into session-private
   temporary files (up to 20 MiB decoded per image, `0600` files inside a `0700` directory,
-  cleaned up on session close and process exit) referenced for Doubao's native Read tool. The
-  wire carries text and `resource_link` blocks, never an ACP `image` block.
+  cleaned up on session close and process exit) referenced for Doubao's native Read tool.
+  The provider checks the prompt with its system header and estimated attachment paths before
+  writing any image, then checks the final prompt before sending it. Image inputs go over the wire as text paths.
 - `elicitation/create` maps to Paseo interactive questions (`kind: "question"`), including
   single-select, multi-select, free text and custom `:text` answers. `fs/read_text_file` serves
   bounded workspace text, while `resource_link` attachments share a cumulative 64 KiB prompt
@@ -192,6 +195,23 @@ paseo permit allow <agent-id>
   that injection.
 - Provider metadata exposes the documentation URL, install URL and a version-aware
   `installation.inspect` probe.
+
+### Reply rendering and session recovery
+
+- Consecutive assistant blocks without a tool boundary share one message, keeping the reply
+  and its disclaimer visible when Paseo collapses a turn. This works in both live transports and
+  in ACP with `history: "replay"`. A non-prefix `stream-json` revision gets its own message ID.
+- Leaked `<interaction_ask>` blocks become Markdown as text streams in. The sanitizer preserves
+  fenced code, inline code spans, and indented code blocks. Each update extends the text already shown.
+- ACP replay budgets each text item separately and evicts older text first when the replay
+  budget fills. It removes the exact `[System instructions]` wrapper for the configured prompt.
+  If future CLI versions emit non-text reply chunks, resources and images with URIs get readable
+  text or links, and audio and images without URIs get text placeholders.
+- Both transports accept either saved session-ID field. Switching transport can resume the same
+  native session as long as the CLI can still load it.
+- ACP tool cards recognize fetch URLs, retain search results and file creation contents or diffs,
+  and carry approval command details into later updates. Generic shell titles use the first line
+  of the command.
 
 ## Security
 
@@ -226,6 +246,7 @@ npm run scenarios # everyday tasks, image generation, long task, concurrency cap
 | Suite | Covers |
 | --- | --- |
 | `stream.test.ts` | NDJSON framing, CRLF, split UTF-8, deltas, result precedence, caps |
+| `sanitize.test.ts` | streamed question tags, code protection, monotonic output across 128 UTF-8 split runs |
 | `catalog.test.ts` | model list mapping, duplicate ids, TTL, single-flight, failure fallback |
 | `sessions.test.ts` | `--list` mapping, persisted native ids |
 | `args.test.ts` | argument order for fresh and resumed turns |
@@ -246,15 +267,25 @@ See [docs/TESTING.md](docs/TESTING.md) for the full matrix and environment varia
 
 - Type checking and unit tests cover Paseo SDK **0.15.0**, **0.17.6**, and **0.18.1**. Earlier daemon E2E and live ACP runs covered **0.17.4**, **0.17.6**, and **0.18.1**, including HTTP/SSE MCP capability filtering on 0.18.1.
 - Doubao CLI: **2.38.4** (live cloud verified on Linux and macOS).
-- The suite has **272 unit tests**, including **82 ACP tests**, and **5 live CLI tests** gated by `DOUBAO_LIVE=1`. The 0.15.0 SDK skips one unit test for request cancellation because it lacks that capability.
+- The suite has **304 unit tests**, including **90 ACP tests**, and **5 live CLI tests** gated by `DOUBAO_LIVE=1`. The 0.15.0 SDK skips one unit test for request cancellation because it lacks that capability.
 - Live ACP verification (Doubao 2.38.4 + Paseo 0.17.6): dual-transport daemon E2E, multi-step web search + 15 consecutive interactive `Bash` approvals via `paseo permit`, real `elicitation/create` single-select question round-trip, real 64×64 PNG color vision via `prompt.image` (with temp file/dir cleanup verified), workspace `resource_link` + `fs/read_text_file`, `command`/`skill` classification, `systemPrompt` injection, `installation.inspect` version probing, idle eviction + transparent `session/load` hot reload, and live `session/cancel` interrupt with zero orphan processes.
+- Linux (`swas`): 8/8 live checks passed with an isolated Paseo 0.17.6 daemon, including a
+  news reply with a disclaimer, file tools, reload and resume, approval, cancellation, image
+  input, `/compact`, and a `stream-json` smoke test. Follow-up direct ACP and Paseo 0.18.1 checks verified
+  structured questions, multi-image and mixed attachments, and text delivery of generated files.
+- macOS (`menglingyu`, Paseo 0.18.1): slash commands, cloud skills, stdio MCP with HTTP
+  filtering, four pages of session listing, and four model families were exercised. Rebuilding
+  source at `970c145` verified system header removal and multi-block merging on the same live replay
+  that failed with the older deployed build.
 - Scenarios (`stream-json`): **8/8** — quick answer, news search, file write, code reading, multi-turn, image, long task with a concurrency probe.
 - Soak (`stream-json`): **20 turns**, daemon RSS flat (166 MB peak, 0 MB growth), zero leaked processes, resume after restart.
 - Interrupt: a real image turn stopped mid-flight, zero Doubao processes left, agent back to idle.
 
 ### Known limitations
 
-- Tool calls render as cards, but their results are text; structured diffs only appear when the CLI returns one.
+- Doubao CLI 2.38.4 emits text content blocks over ACP. Generated images, files, and business-card
+  results can arrive as text, links, or paths. The CLI supplies no native output attachments in these
+  cases. Tool cards can show a diff when the CLI sends one.
 - The CLI service can kill a single turn around 90–100 s when one model request gets large. Keep prompts focused or split them.
 - The `stream-json` transport cannot route interactive approvals through Paseo. Use ACP for
   approval prompts (see Security).
@@ -264,6 +295,8 @@ See [docs/TESTING.md](docs/TESTING.md) for the full matrix and environment varia
   `prompt.steer` (mid-turn concurrent prompt returns `-32901 busy`), `session/revert` /
   `session/archive`, and HTTP/SSE MCP servers (`mcpCapabilities: {}`) are not yet exposed by the
   CLI itself.
+- ACP `availableModes` exposes `default`, `plan`, and `bypass_permissions`. The standalone CLI's
+  `auto` permission mode is unavailable over ACP.
 - The catalogue is cached for 5 minutes; account model changes can lag.
 - On `stream-json`, interrupt sends `SIGINT`, then `SIGKILL` after 3 seconds.
 

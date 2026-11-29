@@ -54,6 +54,7 @@ import { readPersistedSessionId } from "./sessions.js";
 const CANCEL_GRACE_MS = 5000;
 const CANCELLED = { outcome: { outcome: "cancelled" } };
 const CANCELLED_ELICITATION = { action: "cancel" };
+const IMAGE_DIR_PREFIX = "paseo-doubao-img-";
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
 const MAX_TEXT_FILE_BYTES = 64 * 1024;
 const sessionImageDirs = new Set<string>();
@@ -293,7 +294,18 @@ export class AcpSession {
       runtime = await this.ensureRuntime("skip", turn.startup.signal);
       checkAdmission();
       const header = this.systemPromptHeader(prompt, preview);
-      if (header) validatePromptText(header + preview, this.limits.maxPromptBytes);
+      if (prompt.input.type === "message" && prompt.input.content.some(({ type }) => type === "image")) {
+        // mkdtemp adds six ASCII characters. Counting every image also bounds the
+        // sequence numbers when some files later fall back to a shorter summary.
+        const dir = this.imageDir ?? join(tmpdir(), IMAGE_DIR_PREFIX + "XXXXXX");
+        let sequence = this.imageSequence;
+        const admission = formatAcpPrompt(prompt, {
+          image: ({ mimeType }) => imageReference(imagePath(dir, ++sequence, mimeType), mimeType),
+        });
+        validatePromptText((header ?? "") + admission.text, this.limits.maxPromptBytes);
+      } else if (header) {
+        validatePromptText(header + preview, this.limits.maxPromptBytes);
+      }
 
       let remainingResourceBytes = MAX_TEXT_FILE_BYTES;
       const { blocks, text } = formatAcpPrompt(prompt, {
@@ -564,11 +576,10 @@ export class AcpSession {
     if (!bytes) return fallback;
     try {
       const dir = this.ensureImageDirectory();
-      const extension = imageExtension(item.mimeType);
-      const path = join(dir, `image-${++this.imageSequence}.${extension}`);
+      const path = imagePath(dir, ++this.imageSequence, item.mimeType);
       images.push(path);
       writeFileSync(path, bytes, { mode: 0o600 });
-      return `[Attached image: ${path} (${item.mimeType}). Read this image file directly to inspect it.]`;
+      return imageReference(path, item.mimeType);
     } catch {
       return fallback;
     }
@@ -576,7 +587,7 @@ export class AcpSession {
 
   private ensureImageDirectory(): string {
     if (this.imageDir) return this.imageDir;
-    const dir = mkdtempSync(join(tmpdir(), "paseo-doubao-img-"));
+    const dir = mkdtempSync(join(tmpdir(), IMAGE_DIR_PREFIX));
     sessionImageDirs.add(dir);
     if (!imageExitHookInstalled) {
       imageExitHookInstalled = true;
@@ -981,6 +992,14 @@ function imageExtension(mimeType: string): string {
     default:
       return "bin";
   }
+}
+
+function imagePath(dir: string, sequence: number, mimeType: string): string {
+  return join(dir, `image-${sequence}.${imageExtension(mimeType)}`);
+}
+
+function imageReference(path: string, mimeType: string): string {
+  return `[Attached image: ${path} (${mimeType}). Read this image file directly to inspect it.]`;
 }
 
 function positiveInteger(value: unknown, name: string): number | undefined {

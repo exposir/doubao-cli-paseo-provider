@@ -117,16 +117,17 @@ doubao model list --output-format json
 
 | 限制 | 默认 | 触发后 |
 | --- | --- | --- |
-| `maxConcurrentTurns` | 2 | 两种传输及所有连接共用上限，超出时返回 `TOO_MANY_TURNS` |
+| `maxConcurrentTurns` | 4 | 两种传输及所有连接共用的活跃轮次上限，超出时返回 `TOO_MANY_TURNS` |
 | `maxTurnMs` | 30 分钟 | 终止本轮，`TURN_TIMEOUT` |
 | `stallTimeoutMs` | 10 分钟 | 无输出则终止，返回 `TURN_STALLED`（高于豆包自身 5 分钟工具等待上限）。ACP 等待审批时暂停停滞计时 |
 | `idleRuntimeMs`（ACP） | 5 分钟 | 回收空闲 CLI 进程，下次发消息或改配置时自动恢复 |
-| `maxAssistantBytes` | 4 MiB | 在 UTF-8 边界截断并标记，ACP 的回复和思考共用上限 |
+| `maxAssistantBytes` | 4 MiB | 回复按整轮累计，工具调用前后共用预算。ACP 思考使用同样大小的独立预算。截断保留完整的 UTF-8 字符，并加标记 |
 | `maxStderrBytes` | 64 KiB | 错误详情截断并标记 |
 | `maxPromptBytes` | 1 MiB / 262,144 码点 | 启动前拒绝，`PROMPT_TOO_LARGE` |
 | `minFreeDiskBytes` | 512 MiB | 拒绝本轮，`DISK_LOW` |
 
 单次工具调用的卡片输出上限为 64 KiB，避免一条命令把 daemon 撑大。
+两种传输都可以取消磁盘探测等待。若 `statfs` 超过五秒，provider 记录告警并继续本轮。
 
 无需重新构建即可调整：
 
@@ -150,7 +151,7 @@ export DOUBAO_PASEO_MIN_FREE_DISK_MB=1024
 ### ACP 模式（可选）
 
 在 daemon 环境变量中设置 `DOUBAO_PASEO_TRANSPORT=acp`（或在嵌入时调用
-`createDoubaoProvider({ transport: "acp" })`），即可启用自研豆包原生 ACP v1 驱动。它零新增运行依赖，直接通过 JSON-RPC 2.0 对接 `doubao acp serve`（2.38.4），同时兼容 Paseo **0.15.0** 和 **0.17.6**。宿主提供 `session.launch_wrap` 时可包装会话启动命令。
+`createDoubaoProvider({ transport: "acp" })`），即可启用自研豆包原生 ACP v1 驱动。它零新增运行依赖，直接通过 JSON-RPC 2.0 对接 `doubao acp serve`（2.38.4），兼容 Paseo **0.15.0**、**0.17.6** 和 **0.18.1**。宿主提供 `session.launch_wrap` 时可包装会话启动命令。
 
 ```bash
 # 用 ACP 模式跑临时 daemon 端到端验证
@@ -164,10 +165,23 @@ paseo permit allow <agent-id>
 - 新会话就绪时即可看到 `/compact` 等命令和账号 Skills。ACP 同时支持 `stdio` MCP 透传、交互式工具审批（`paseo permit ls` 展示实际命令/路径摘要）、思考流、计划和完整工具卡片（`shell`、`read`、`write`、`edit`、`search`、`fetch`、`think`、`switch_mode`）。
 - 默认空闲五分钟后回收进程（典型 RSS 约 150 MB）。下次发消息或改配置时，已绑定云端的会话自动加载，恢复服务端仍提供的配置选项，跳过历史回放。零轮会话会重建，豆包在首轮完成后才持久化原生 ID。
 - 中断、超时和关闭会话时，先结束待审批请求与待答表单并发送 `session/cancel`。若五秒内仍无回包，驱动会强杀本地 POSIX 进程组，并保留已绑定的会话 ID 供下次加载。启动失败和异常退出会附上有字节上限的 stderr。
-- 协商 `prompt.image` 后，图片附件会写入会话私有临时文件（单图解码上限 20 MiB，目录权限 `0700`、文件权限 `0600`，会话关闭及进程退出自动清理），以文本路径交给豆包原生 Read 工具以视觉方式读取。线上内容只使用 text 和 `resource_link`，不会发送 ACP `image` 块。
+- 协商 `prompt.image` 后，图片附件会写入会话私有临时文件（单图解码上限 20 MiB，目录权限 `0700`、文件权限 `0600`，会话关闭及进程退出自动清理），以文本路径交给豆包原生 Read 工具。写入任何图片前先按系统提示头和附件路径上界校验，发送前再校验实际提示词。
 - `elicitation/create` 映射为 Paseo 原生交互问题（`kind: "question"`），支持单选、多选、自由文本和自定义 `:text` 回答。`fs/read_text_file` 在 64 KiB 内读取工作区文本，多个 `resource_link` 共用同一轮 64 KiB 累计预算，超限、二进制或工作区外文件自动安全回退为文本摘要。
 - `init`、`review`、`compact`、`agent-new` 与云端 Skills 会分别标记为 `command` 和 `skill`。新未绑定会话的首条普通消息注入一次 `systemPrompt`（保持用户时间线干净），斜杠命令和续聊会话会跳过注入。
 - provider 元数据提供文档 URL、安装 URL 和可识别版本号的 `installation.inspect`。
+
+### 回复展示与会话恢复
+
+- 没有工具调用隔开的连续回复块会合成一条消息。Paseo 折叠回合时，正文和免责声明仍一起显示。
+  两种传输的实时回复和 ACP 的 `history: "replay"` 都适用。`stream-json` 收到覆盖旧内容的修订时使用新的消息 ID。
+- 混入回复的 `<interaction_ask>` 会流式转换成 Markdown，保留围栏代码块、行内代码和缩进代码块。
+  每次更新只在已显示的文本后追加。
+- ACP 历史回放给每条文本单独分配额度，总预算用满时优先保留近期内容。回放会移除与当前系统提示词
+  精确匹配的 `[System instructions]` 包装。未来 CLI 若输出非文本块，资源和带 URI 的图片会转成可读文本或链接，
+  音频和无 URI 的图片会显示文本占位。
+- 两种传输都识别两种持久化会话 ID 字段。只要 CLI 仍能加载该 ID，切换传输也能续聊同一个原生会话。
+- ACP 工具卡识别网页抓取 URL，保留搜索结果、创建文件的内容或 diff，并把审批帧里的命令信息带到后续更新。
+  通用 Shell 标题改用命令首行摘要。
 
 ## 安全边界
 
@@ -176,7 +190,8 @@ paseo permit allow <agent-id>
 而触发服务端交互审批的操作会被 CLI 自动拒绝并在结果中返回 `permission_denials`。
 
 需要隔离时，把 daemon 或工作区放进容器、沙箱或独立用户下运行；不要把它指向不能接受无人值守
-写入的目录。新会话会有一条可关闭的 warning 说明这一点；受控环境可用
+写入的目录。`stream-json` 在工具调用试图启动嵌套的豆包或 Paseo 轮次时终止当前轮次并取消工具卡。
+新会话会有一条可关闭的警告说明审批行为。受控环境可用
 `DOUBAO_PASEO_SUPPRESS_NOTICES=1` 关掉。
 
 ## 开发
@@ -195,6 +210,7 @@ npm run scenarios # 日常任务、图片、长任务、并发上限
 | 测试 | 覆盖 |
 | --- | --- |
 | `stream.test.ts` | NDJSON 拆包、CRLF、UTF-8 跨包、增量、result 优先级、截断 |
+| `sanitize.test.ts` | 流式问题标签清洗、代码保护、128 组 UTF-8 切分下的单调追加 |
 | `catalog.test.ts` | 模型列表映射、重复 id、TTL、并发合并、失败回退 |
 | `sessions.test.ts` | `--list` 映射、持久化 id |
 | `args.test.ts` | 新会话与续聊的参数顺序 |
@@ -215,20 +231,28 @@ npm run scenarios # 日常任务、图片、长任务、并发上限
 
 - Paseo 插件 SDK **0.15.0**、**0.17.6** 与 **0.18.1** 均已通过类型检查和单测。先前的 daemon E2E 与实机 ACP 已在 **0.17.4**、**0.17.6** 与 **0.18.1** 验证，覆盖 0.18.1 注入的 HTTP/SSE MCP 能力过滤。
 - 豆包 CLI：**2.38.4**（Linux 与 macOS 实网全链路验证）。
-- 测试包含 **272 个单测**（含 **82 个 ACP 用例**）和由 `DOUBAO_LIVE=1` 启用的 **5 个真实 CLI 用例**。0.15.0 SDK 缺少请求取消能力，对应单测会跳过。
+- 测试包含 **304 个单测**（含 **90 个 ACP 用例**）和由 `DOUBAO_LIVE=1` 启用的 **5 个真实 CLI 用例**。0.15.0 SDK 缺少请求取消能力，对应单测会跳过。
 - 实网 ACP 深度验证（豆包 2.38.4 + Paseo 0.17.6）：双传输 daemon E2E、多轮联网搜新闻 + 15 次连续 `Bash` 审批（`paseo permit`）、真实 `elicitation/create` 单选表单回环、真实 64×64 PNG 颜色视觉识别（`prompt.image` 及临时文件/目录清理验证）、工作区 `resource_link` + `fs/read_text_file`、`command`/`skill` 分类、`systemPrompt` 注入、`installation.inspect` 版本探测、空闲回收后 `session/load` 透明热重载，以及实网 `session/cancel` 中断且零孤儿进程。
+- Linux（`swas`）用隔离的 Paseo 0.17.6 daemon 完成 **8/8** 项实测，覆盖新闻与免责声明、文件工具、
+  重载续聊、审批、中断、图片输入、`/compact` 和 `stream-json` 回退。随后通过直连 ACP 和 Paseo 0.18.1 验证了结构化提问、
+  多图和混合附件输入，以及生成文件以文本交付。
+- macOS（`menglingyu`，Paseo 0.18.1）验证了斜杠命令、云端 Skills、stdio MCP 与 HTTP 过滤、
+  四页会话列表和四个模型家族。旧部署产物回放失败，现场重编 `970c145` 后对同一真实会话复测，
+  确认系统提示头已剥离，多块正文已合并。
 - 场景（`stream-json`）：**8/8** 通过——快问快答、新闻搜索、写文件、读代码、多轮回忆、图片、长任务 + 并发探针。
 - Soak（`stream-json`）：**20 轮**，daemon RSS 平稳（峰值 166 MB，增长 0 MB），零残留进程，重启后仍能续聊。
 - 中断：真实图片任务中途停止，豆包进程清零，agent 回到 idle。
 
 ### 已知限制
 
-- 工具调用已经是卡片，但结果是文本；只有 CLI 返回 diff 时才展示结构化 diff。
+- 豆包 CLI 2.38.4 在 ACP 上只发文本内容块。生成的图片、文件及业务卡片结果可以文本、链接或路径送达。
+  这些场景没有原生输出附件。CLI 返回 diff 时，工具卡可展示 diff。
 - 单个模型请求过大时，CLI 服务会在 90–100 秒左右杀掉整轮，请拆分提示词。
 - `stream-json` 无头模式无法通过 Paseo 做交互式权限审批。需要审批弹窗时使用 ACP（见“安全边界”）。
 - `stream-json` 中图片仍是文本摘要。ACP 会把图片物化为本地文件，供豆包原生 Read
   工具以视觉方式读取。
 - 豆包 CLI 2.38.4 自身 ACP 服务端上限：`usage_update`（token/上下文指标）、`prompt.steer`（同会话并发 prompt 返回 `-32901 busy`）、`session/revert`/`archive` 以及 HTTP/SSE MCP（`mcpCapabilities: {}`）需等待上游 CLI 支持。
+- ACP 的 `availableModes` 只暴露 `default`、`plan` 和 `bypass_permissions`。独立 CLI 的 `auto` 审批模式在 ACP 中不可用。
 - 模型目录缓存 5 分钟，账号模型变更会有延迟。
 - `stream-json` 中断先发 `SIGINT`，3 秒后升级为 `SIGKILL`。
 

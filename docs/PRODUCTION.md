@@ -7,7 +7,7 @@ Operational checklist for running the Doubao provider on a shared host.
 | Component | Verified |
 | --- | --- |
 | Paseo plugin SDK | 0.15.0, 0.17.6, and 0.18.1 for both transports |
-| Paseo daemon | 0.17.6 for the published `stream-json` E2E and soak results |
+| Paseo daemon | 0.17.6 for the published `stream-json` E2E and soak results. Live ACP also verified with 0.18.1 on Linux and macOS |
 | Doubao CLI | 2.38.4; `stream-json` or ACP v1 over stdio |
 
 The daemon defaults to `stream-json`. Set `DOUBAO_PASEO_TRANSPORT=acp` to enable the native
@@ -21,25 +21,27 @@ the CLI service may still be starting.
 | Item | Value |
 | --- | --- |
 | One Doubao turn process | ~150 MB RSS (plus short-lived helpers) |
-| Default concurrent turns | 2 across all connections and both transports, about 300 MB for their CLI processes |
+| Default concurrent turns | 4 across all connections and both transports, about 600 MB for four active CLI processes |
 | Inactive ACP process | Reclaimed after five minutes by default |
-| Assistant text kept per turn | 4 MiB, shared by assistant replies and reasoning in ACP |
+| Assistant text kept per turn | 4 MiB across tool boundaries in both transports. ACP allows a separate 4 MiB for reasoning |
 | Worst-case stderr kept | 64 KiB |
 
 On a 1.6 GB host, keep `DOUBAO_PASEO_MAX_TURNS=1` if the Paseo daemon and other
 agents already use more than 600 MB. When using ACP, also budget for recently used
-and newly opened sessions during their idle window. The turn cap counts active turns.
+and newly opened sessions during their idle window, plus the daemon and other host services.
+The turn cap counts active turns.
 
 Disk is not fully under the plugin's control: files the agent creates (images,
 generated projects) are written by the CLI. The provider refuses to start a turn
-when free space is below `minFreeDiskBytes` (default 512 MiB), but you still need
-external cleanup or quotas for long-lived workspaces.
+when free space is below `minFreeDiskBytes` (default 512 MiB). The `statfs` wait is
+cancellable and gives up after five seconds with a warning. The turn proceeds if the
+probe times out. Long-lived workspaces need external cleanup or quotas.
 
 ## Limits
 
 | Limit | Default | Environment variable |
 | --- | --- | --- |
-| `maxConcurrentTurns` | 2 | `DOUBAO_PASEO_MAX_TURNS` |
+| `maxConcurrentTurns` | 4 | `DOUBAO_PASEO_MAX_TURNS` |
 | `maxTurnMs` | 30 min | `DOUBAO_PASEO_MAX_TURN_MS` |
 | `stallTimeoutMs` | 10 min | `DOUBAO_PASEO_STALL_MS` |
 | `idleRuntimeMs` (ACP only) | 5 min | `DOUBAO_PASEO_IDLE_MS` |
@@ -58,7 +60,10 @@ still applies, and tool output is capped at 64 KiB per card.
 - Catalogue discovery shares a five-minute `doubao model list` cache per launch and working directory. `session/list`
   uses a separate, time-bounded subprocess and returns IDs accepted by `session/load`.
 - Commands that arrive during `session/new` are delivered before the session is ready.
-  Initial history replay is opt-in via Paseo's `history: "replay"`.
+  The provider publishes `session.ready` after releasing the session lock so the first
+  prompt can follow immediately. Initial history replay is opt-in via Paseo's
+  `history: "replay"`. Replay budgets each text item separately and drops older text first
+  under the total text budget. It removes the exact wrapper for the configured system prompt.
 - A pending approval pauses the stall watchdog. The hard turn deadline continues to run.
   Interrupt, timeout, stall and close cancel pending approval requests and send `session/cancel`.
   After a five-second grace period, an unresponsive turn is stopped with a process-group kill.
@@ -71,7 +76,9 @@ still applies, and tool output is capped at 64 KiB per card.
 - The negotiated `prompt.image` capability decodes and stores image inputs one file at a time
   under a session-private `0700` directory with `0600` files. The prompt references absolute
   paths for Doubao's native Read tool and removes the directory when the session closes.
-  Invalid or oversized images use a text fallback.
+  Invalid or oversized images use a text fallback. Before writing files, the provider validates
+  the wrapped prompt with an upper bound on the image paths. It checks the final text again
+  before sending the prompt.
 - `elicitation/create` questions share the approval lifecycle, including a paused stall timer,
   cancellation and `canStopRuntime = false` while an answer is pending. The requested
   `fs/read_text_file` callback serves only real regular files inside the workspace and limits
@@ -91,6 +98,9 @@ still applies, and tool output is capped at 64 KiB per card.
   In `stream-json`, an explicit session-not-found result from a resumed turn clears the ID.
   After the stream-json launcher exits, its pipes have 500 ms to drain before the
   provider forces cleanup and releases the turn slot.
+- ACP reads the `doubaoSessionId` field saved by `stream-json`. Likewise, `stream-json`
+  accepts ACP's `sessionId`. Switching transports keeps the same native session if Doubao
+  still accepts the ID. Each transport continues to write its own version-1 persistence format.
 
 ## Security
 
@@ -116,8 +126,9 @@ CLI supplied it. ACP crash and startup failures include buffered CLI stderr.
 [doubao-provider] assistant output truncated at 4194304 bytes (session ...)
 [doubao-provider] turn ... exceeded 1800000 ms and was stopped (session ...)
 [doubao-provider] turn ... produced no output for 600000 ms (session ...)
-[doubao-provider] refusing turn: 2 running, limit 2
+[doubao-provider] refusing turn: 4 running, limit 4
 [doubao-provider] refusing turn in /path: 120 MB free, 512 MB required
+[doubao-provider] filesystem probe in /path exceeded 5000 ms; continuing without a disk guard
 [doubao-provider] reaped N stale child process(es) from a previous daemon
 ```
 
@@ -148,7 +159,7 @@ Failure codes surfaced to Paseo:
 
 ```bash
 npm run typecheck       # default SDK 0.17.6
-npm test                # 272 unit tests, including 82 ACP tests
+npm test                # 304 unit tests, including 90 ACP tests
 npm run test:live       # + 5 live tests
 npm run e2e             # throwaway daemon, 2 turns
 npm run e2e:draw        # 3-turn drawing flow
@@ -170,22 +181,39 @@ Real interrupt (same host): during an image turn two Doubao processes were runni
 
 Scenario suite (same host): quick answer 13 s, news search 25 s, file write 32 s, code
 reading 18 s, multi-turn recall 32 s, image 66 s, long four-file task 24 s with 0 MB RSS
-growth, and the concurrency probe was rejected while the long task was running.
+growth, and the second turn was rejected under the script's explicit one-turn limit.
+
+Linux (`swas`) passed 8/8 live checks with an isolated Paseo 0.17.6 daemon and Doubao CLI
+2.38.4. These covered ACP news with a disclaimer, file tools, reload and resume, approvals,
+cancellation and follow-up, vision, and `/compact`, plus a `stream-json` smoke test and cleanup.
+Follow-up tests used direct ACP and Paseo 0.18.1. They verified structured questions, multiple
+images and mixed attachments, and generated-file delivery via text paths.
+
+On macOS (`menglingyu`, Paseo 0.18.1, Doubao CLI 2.38.4), live checks exercised slash
+commands, cloud skills, stdio MCP with HTTP filtering, four pages of session listing, and four
+model families. The deployed build failed a replay check. Rebuilding `970c145` in isolation
+and replaying the same native session verified both wrapper removal and multi-block merging.
+These are prior live checks. See [Testing](TESTING.md) for current local validation.
 
 ## Upgrade and rollback
 
-The plugin has no persisted config of its own; provider state lives in Paseo's agent
-files. To upgrade, replace the directory (or git ref) and run `paseo plugin reload
-doubao-cli-paseo`. To roll back, reinstall the previous tag and reload. Existing agents
-keep their Doubao session ids as long as the CLI still accepts them.
+The plugin has no persisted config of its own. Provider state lives in Paseo's agent files.
+After selecting the new source ref on each host, run `npm ci` and `npm run build` in its
+plugin directory before `paseo plugin reload doubao-cli-paseo`. This keeps `dist/` in sync
+for any launcher that uses the compiled entry point. To roll back, select the previous ref,
+rebuild it and reload. Existing agents keep their native IDs as long as Doubao accepts them.
 
 ## Known limitations
 
-- Tool calls render as Paseo cards; results are text, and structured diffs appear only when the
-  CLI returns one.
+- Doubao CLI 2.38.4 emits text content blocks over ACP. Generated images, file
+  deliveries, and business-card results can arrive as text, links, or paths. Tool
+  calls can show a diff if the CLI supplies one.
+- Doubao's ACP `availableModes` lists `default`, `plan`, and `bypass_permissions`.
+  The CLI's standalone `auto` permission mode is unavailable via ACP. The CLI also lacks ACP
+  `usage_update`, mid-turn steering, revert/archive, and HTTP/SSE MCP support.
 - A single model request that grows too large can be killed by the CLI service around 90–100 s.
   Split big analyses into smaller prompts.
 - `stream-json` headless approval modes are advisory. ACP carries the CLI's interactive
   permission requests (see Security).
 - The catalogue is cached for 5 minutes; account model changes can lag.
-- Interrupt sends `SIGINT`, then `SIGKILL` after 3 seconds.
+- In `stream-json`, interrupt sends `SIGINT`, then `SIGKILL` after 3 seconds.
