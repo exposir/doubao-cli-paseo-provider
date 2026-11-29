@@ -240,7 +240,7 @@ npm run scenarios # 日常任务、图片、长任务、并发上限
 | **工具卡片与命令** | 已验证（ACP） | 支持 `shell`（泛化标题取命令首行、审批帧命令透传后续更新）、`read`、`write`（保留内容/diff）、`edit`、`search`（保留候选链接）、`fetch`（URL 准确归类）、`think`、`switch_mode`；支持 `plan` 更新、`command`/`skill` 分类与 `stdio` MCP 透传 |
 | **多模态与附件** | 已验证（ACP） | 通过 `prompt.image` 支持单图/多图真视觉识别（`0700`/`0600` 私有临时文件、写盘前准入校验、退出自动清理）；`resource_link` + `fs/read_text_file` 共享 64 KiB 累计预算；二进制附件安全降级；内置面向未来 CLI 版本的非文本 ACP 块降级渲染 |
 | **会话恢复与资源护栏** | 已验证（双传输） | ACP 与 `stream-json` 跨传输续聊（双向识别 `sessionId` / `doubaoSessionId`）；回放按条独立预算、优先保留近期内容并精准剥离 `[System instructions]`；回复与思考独立 4 MiB 预算、`stream-json` 跨工具整轮上限；全局默认 4 并发；可取消 5 秒磁盘探测；空闲回收 + 透明 `session/load`；POSIX 进程组零孤儿清理 |
-| **测试与质量水位** | 已验证 | **304** 个单测（含 **90** 个 ACP 用例）在 SDK `0.17.6`/`0.18.1` 全过（`0.15.0` 为 **303**，跳过 `request.cancel`）；V8 覆盖率 **97.06% 行 / 89.39% 分支 / 97.24% 函数**；Linux（`swas`）全量 live 套件 **309/309 通过**；Linux（`swas`）与 macOS（`menglingyu`，Paseo `0.18.1`）真机全链路验证通过，另含 `stream-json` 8/8 场景、20 轮 soak（峰值 166 MB、增长 0 MB）与任务中断实测 |
+| **测试与覆盖率** | 已验证 | SDK `0.17.6`/`0.18.1` 通过 **311** 个单测，含 **91** 个 ACP 用例。`0.15.0` 跳过 `request.cancel`，通过 **310** 个。V8 覆盖率为 **97.20% 行 / 89.69% 分支 / 97.31% 函数**。此前 Linux（`swas`）真机套件 **309/309** 通过，Linux 和 macOS（`menglingyu`，Paseo `0.18.1`）均验证过 daemon 和 ACP，另有 `stream-json` 8/8 场景、20 轮长跑（RSS 峰值 166 MB、增长 0 MB）和中途取消验证。 |
 
 ### 豆包 CLI 2.38.4 上游边界（插件层无法绕过）
 

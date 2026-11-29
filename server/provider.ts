@@ -17,7 +17,7 @@ import {
   reapStaleChildrenOnce,
   type DoubaoProviderRegistration,
 } from "./cli.js";
-import { DoubaoError, errorPayload } from "./errors.js";
+import { DoubaoError, errorPayload, withErrorHint } from "./errors.js";
 import { resolveLimits, withTurnSlot, type Limits } from "./limits.js";
 import { listSessions } from "./sessions.js";
 import { Session } from "./session.js";
@@ -214,7 +214,7 @@ function createConnection(
   }
 
   function failed(input: ProviderInput, error: unknown): void {
-    const payload = errorPayload(error);
+    const payload = withErrorHint(errorPayload(error));
 
     if (input.type === "session.prompt") {
       emit({

@@ -23,7 +23,7 @@ import {
   reapStaleChildrenOnce,
   type DoubaoProviderRegistration,
 } from "./cli.js";
-import { DoubaoError, errorPayload } from "./errors.js";
+import { DoubaoError, errorPayload, withErrorHint } from "./errors.js";
 import { MAX_TIMEOUT_MS, resolveLimits, withTurnSlot, type Limits } from "./limits.js";
 
 const STARTUP_TIMEOUT_MS = 35_000;
@@ -196,7 +196,7 @@ function createConnection(
   }
 
   function fail(input: AcpInput, error: unknown): void {
-    const payload = errorPayload(error);
+    const payload = withErrorHint(errorPayload(error));
     if (input.type === "session.prompt") {
       emit({
         type: "session.prompt_result", sessionId: input.sessionId, clientMessageId: input.prompt.clientMessageId,

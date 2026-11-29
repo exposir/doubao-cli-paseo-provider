@@ -255,6 +255,7 @@ test("exit code 4 (login_required) preserves the persisted native session id", a
   const failed = events.find((event) => event.type === "session.turn" && event.state === "failed");
   assert.ok(failed && failed.type === "session.turn");
   assert.equal(failed.error?.code, "EXIT_4");
+  assert.match(failed.error?.message ?? "", /Run doubao login on the Paseo host/);
   assert.equal(
     (session.getPersistence()?.data as { doubaoSessionId?: string } | undefined)?.doubaoSessionId,
     "keep-me",
@@ -301,6 +302,37 @@ test("a CLI result error reports its message, structured code and cloud log_id",
         /automatically denied.*Bash/i.test(event.item.message),
     ),
   );
+});
+
+test("stream-json keeps the native capacity code and adds the retry hint", async (t) => {
+  const cli = fakeCli(`printf '%s\\n' '{"type":"result","is_error":true,"error":{"code":"capacity_exceeded"},"errors":["Too many requests. Please try again later. (error code 710022004)"]}'`);
+  t.after(() => rmSync(cli.dir, { recursive: true, force: true }));
+  const events: ProviderEvent[] = [];
+  await createSession(cli, cli.dir, events).prompt(prompt());
+  const failed = events.find((event) => event.type === "session.turn" && event.state === "failed");
+  assert.ok(failed?.type === "session.turn");
+  assert.deepEqual(failed.error, {
+    code: "DOUBAO_CAPACITY_EXCEEDED",
+    message: "Too many requests. Please try again later. (error code 710022004)\nPause before sending another request. Avoid retrying repeatedly.",
+  });
+});
+
+test("stream-json timing measures binding and the first text from a result-only reply", async (t) => {
+  const warn = t.mock.method(console, "warn", () => {});
+  let tick = 0;
+  t.mock.method(performance, "now", () => tick += 5000);
+  const cli = fakeCli([
+    `printf '%s\\n' '{"type":"system","session_id":"private-native-id"}'`,
+    `printf '%s\\n' '{"type":"result","is_error":false,"result":"private reply"}'`,
+  ].join("\n"));
+  t.after(() => rmSync(cli.dir, { recursive: true, force: true }));
+  const events: ProviderEvent[] = [];
+  await createSession(cli, cli.dir, events).prompt(prompt("private user message"));
+
+  assert.equal(assistantText(events), "private reply");
+  assert.equal(warn.mock.callCount(), 1);
+  assert.match(String(warn.mock.calls[0].arguments[0]),
+    /^\[doubao-provider\] stream-json prompt completed turn=[\w-]+ total=30000ms first_text=10000ms admission=5000ms disk=5000ms spawn_send=5000ms wait_session=5000ms wait_text=5000ms stream=5000ms$/);
 });
 
 test("a trailing NDJSON event without a newline is still processed on exit", async () => {

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { DoubaoError, errorPayload, summarizeStderr } from "../server/errors.js";
+import { DoubaoError, errorPayload, summarizeStderr, withErrorHint } from "../server/errors.js";
 
 test("summarizeStderr drops CLI log noise", () => {
   const stderr = [
@@ -50,4 +50,27 @@ test("DoubaoError defaults to the generic code", () => {
   const error = new DoubaoError("nope");
   assert.equal(error.code, "DOUBAO_ERROR");
   assert.equal(error.name, "DoubaoError");
+});
+
+test("actionable error hints preserve the original message and code", () => {
+  const login = "Run doubao login on the Paseo host, then try again.";
+  const wait = "Pause before sending another request. Avoid retrying repeatedly.";
+  const shorten = "Shorten or split the message, or remove an attachment, then send it again.";
+  const cases = [
+    ["EXIT_4", "CLI exited with code 4", login],
+    ["DOUBAO_LOGIN_REQUIRED", "login_required", login],
+    ["DOUBAO_LOGIN_REQUIRED", "Your session has expired. Run doubao login to sign in again.", ""],
+    ["DOUBAO_CAPACITY_EXCEEDED", "Too many requests.", wait],
+    ["DOUBAO_INTERNAL_ERROR", "Too many requests. Please try again later. (error code 710022004)", wait],
+    ["DOUBAO_INTERNAL_ERROR", "The service is busy. Please try again later.\nDoubao stderr:\ncontext", wait],
+    ["DOUBAO_INTERNAL_ERROR", "The server returned an error. (error code 710012004)", ""],
+    ["DOUBAO_INTERNAL_ERROR", "Tool output mentions Too many requests. Please try again later.", ""],
+    ["DOUBAO_INVALID_ARGUMENTS", "Invalid request parameters.", ""],
+    ["DOUBAO_SESSION_BUSY", "The session is busy.", ""],
+    ["PROMPT_TOO_LARGE", "Prompt is 20 bytes; the limit is 10", shorten],
+    ["DOUBAO_MESSAGE_TOO_LONG", "标准输入超过 1048576 字节（1 MiB）。", shorten],
+  ] as const;
+  for (const [code, message, hint] of cases) {
+    assert.deepEqual(withErrorHint({ message, code }), { code, message: hint ? `${message}\n${hint}` : message });
+  }
 });

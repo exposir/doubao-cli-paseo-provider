@@ -119,8 +119,31 @@ still applies, and tool output is capped at 64 KiB per card.
 ## Observability
 
 Guard events that are written to the daemon log use a `[doubao-provider]` prefix.
-Failed `stream-json` turns include `result.log_id` in Paseo and the daemon log when the
-CLI supplied it. ACP crash and startup failures include buffered CLI stderr.
+An ACP session open or a prompt that passes local input validation produces one timing
+summary on failure, at 30 seconds of total elapsed time, or at 15 seconds of waiting for
+assistant text. Fast turns have no timing summary. The summary contains elapsed times,
+the outcome and the provider-generated turn ID when available. It contains no prompt,
+attachment, workspace path or raw error message. Failed `stream-json` turns still show
+`result.log_id` in Paseo when present. The summary includes the cloud trace ID if it uses
+the expected identifier characters. ACP crash and startup failures include buffered CLI
+stderr in the Paseo error.
+
+```
+[doubao-provider] acp prompt completed turn=... total=31404ms first_text=20000ms admission=0ms disk=3ms runtime=1100ms session/load=2600ms configure=100ms prepare_prompt=300ms send_prompt=1ms wait_text=20000ms stream=7300ms
+```
+
+- In ACP, `runtime` covers process startup and initialization when needed. Separate
+  `session/new` and `session/load` times distinguish creation from recovery. A prompt on a
+  warm runtime skips those RPCs. `prepare_prompt` covers attachment handling, including
+  image writes. `send_prompt` covers local serialization and queuing to the CLI pipe.
+- In `stream-json`, `spawn_send` covers launching the child and queuing stdin.
+  `wait_session` runs until the CLI reports a native session ID or returns assistant text.
+- `first_text` measures from local submission to the first assistant text received or
+  extracted from a final result. It can include tool or approval time and CLI startup.
+  `first_text=none` means no assistant text arrived. After the first text, `stream`
+  measures the remainder of the request, including any later tools.
+
+Other guard warnings include the following:
 
 ```
 [doubao-provider] assistant output truncated at 4194304 bytes (session ...)
@@ -140,11 +163,12 @@ Failure codes surfaced to Paseo:
 | `TURN_STALLED` | no output within `stallTimeoutMs` |
 | `TOO_MANY_TURNS` | concurrency cap reached |
 | `DISK_LOW` | workspace filesystem below the floor |
-| `PROMPT_TOO_LARGE` | prompt above the byte or code-point limit |
+| `PROMPT_TOO_LARGE` / `DOUBAO_MESSAGE_TOO_LONG` | shorten or split the input, or remove an attachment |
 | `EXIT_n` | CLI exited non-zero |
 | `SPAWN_ERROR` | CLI could not be started |
 | `DOUBAO_RESULT_ERROR` | `result` event reported an error |
-| `DOUBAO_LOGIN_REQUIRED` | Doubao authentication needs attention |
+| `DOUBAO_LOGIN_REQUIRED` / `EXIT_4` | run `doubao login` on the Paseo host |
+| `DOUBAO_CAPACITY_EXCEEDED` | pause before sending another request and avoid repeated retries |
 | `DOUBAO_SESSION_BUSY` | another turn or configuration change is active |
 | `DOUBAO_SESSION_NOT_FOUND` | the cloud session no longer exists |
 | `DOUBAO_INVALID_ARGUMENTS` | Doubao rejected the ACP request parameters |
@@ -155,11 +179,19 @@ Failure codes surfaced to Paseo:
 | `UNKNOWN_SESSION` | request for a session that is not open |
 | `SESSION_EXISTS` | duplicate `session.open` |
 
+The displayed hint preserves the original error and provider code. Doubao CLI 2.38.4
+normalizes cloud errors before serialization. For example, `710012001` becomes
+`login_required` (`-32000` in ACP) and the original number is dropped. `710022004` is
+reported as `capacity_exceeded` in `stream-json` and as ACP `-32603` with the CLI's
+“Too many requests” message. That documented message also gets the pause hint in ACP.
+A generic ACP internal error or an unmapped number alone does not establish why the
+service refused the request.
+
 ## Verification
 
 ```bash
 npm run typecheck       # default SDK 0.17.6
-npm test                # 304 unit tests, including 90 ACP tests
+npm test                # 311 unit tests, including 91 ACP tests
 npm run test:live       # + 5 live tests
 npm run e2e             # throwaway daemon, 2 turns
 npm run e2e:draw        # 3-turn drawing flow

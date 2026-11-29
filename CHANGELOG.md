@@ -23,6 +23,9 @@
 - Provider `docsUrl` and `installation.inspect` (`doubao --version`) across both transports.
 - ACP has a text fallback for resource, image, and audio chunks. It renders available
   text and links and uses short placeholders for audio and images without a URI.
+- Slow or failed ACP opens and admitted prompts get one timing summary. It separates
+  local preparation, session setup or recovery, first assistant text, and the remaining
+  stream without logging prompt or attachment content.
 - Tool calls are rendered as Paseo cards (`shell`, `read`, `write`, `edit`, `search`, `fetch`,
   `think`, `switch_mode`) with running/completed/failed states and sub-agent `thread_id` scoping.
 - A dismissible warning at `stream-json` session start explains that headless Doubao cannot
@@ -35,6 +38,8 @@
 
 ### Fixed
 
+- Login failures, reported capacity limits and oversized prompts give a concrete next
+  step in Paseo while preserving the original error text and code.
 - `stream-json` now passes prompts over stdin (`-p -`) instead of argv, avoiding Linux
   128 KiB `MAX_ARG_STRLEN` `E2BIG` failures and command-line leakage.
 - `stream-json` now parses real Doubao CLI error payloads (`errors[]`, `error.code`,

@@ -11,7 +11,7 @@ import type {
 } from "@getpaseo/plugin/server/provider";
 import { buildTurnArgs } from "./args.js";
 import { signalProcessGroup, spawnTurn, stopProcess } from "./cli.js";
-import { DoubaoError, summarizeStderr } from "./errors.js";
+import { DoubaoError, summarizeStderr, withErrorHint } from "./errors.js";
 import { BoundedText, requireFreeDisk, resolveLimits, type Limits } from "./limits.js";
 import { extractPromptText, validatePromptText } from "./prompt.js";
 import {
@@ -33,6 +33,7 @@ import {
   resetMessageBuffer,
   type TurnState,
 } from "./stream.js";
+import { RequestTiming } from "./timing.js";
 
 /** Coalesce token deltas so the timeline does not get one event per token. */
 const TEXT_FLUSH_INTERVAL_MS = 80;
@@ -206,6 +207,10 @@ export class Session {
     const text = extractPromptText(prompt);
     validatePromptText(text, this.limits.maxPromptBytes);
 
+    const timing = new RequestTiming("stream-json", "prompt");
+    const turnId = randomUUID();
+    let outcome: "failed" | "completed" = "failed";
+    let logId: string | null = null;
     // Lock synchronously before awaiting disk checks so back-to-back prompts cannot race.
     this.turnInFlight = true;
     this.interrupted = false;
@@ -213,13 +218,13 @@ export class Session {
 
     try {
       if (this.limits.minFreeDiskBytes > 0) {
+        timing.phase("disk");
         await requireFreeDisk(this.config.cwd, this.limits.minFreeDiskBytes, {
           signal: this.turnAbort.signal,
         });
         if (this.closed) throw new DoubaoError("Session is closed");
       }
 
-      const turnId = randomUUID();
       this.turnId = turnId;
       this.assistantMessageSeq = 0;
       this.lastEmittedText = "";
@@ -260,6 +265,7 @@ export class Session {
 
       let child: ChildProcess;
       const resumedId = this.doubaoSessionId;
+      timing.phase("spawn_send");
       try {
         const launch = { ...this.launch, env: { ...this.launch.env, ...this.config.env } };
         child = spawnTurn(launch, this.buildArgs(), this.config.cwd, text);
@@ -274,6 +280,7 @@ export class Session {
         });
         return;
       }
+      timing.phase("wait_session");
       this.activeProcess = child;
       const processExit = watchTurnProcess(child);
       this.stopActiveProcess = processExit.stop;
@@ -317,7 +324,7 @@ export class Session {
         armStallTimer();
         try {
           for (const event of parser.push(chunk)) {
-            this.handleProtocolEvent(event, state, turnId);
+            this.handleProtocolEvent(event, state, turnId, timing);
           }
         } catch (error) {
           stopTurn("line_too_large");
@@ -344,7 +351,7 @@ export class Session {
       if (stopSignal.reason !== "line_too_large") {
         try {
           for (const event of parser.end()) {
-            this.handleProtocolEvent(event, state, turnId);
+            this.handleProtocolEvent(event, state, turnId, timing);
           }
         } catch (error) {
           stopSignal.reason ??= "line_too_large";
@@ -361,14 +368,15 @@ export class Session {
       this.activeProcess = null;
       this.turn = null;
       const failTurn = (message: string, code: string) => {
-        const trace = state.logId ? ` (log_id: ${state.logId})` : "";
-        if (trace) warn(`turn ${turnId} failed with ${code}${trace} (session ${this.id})`);
+        logId = state.logId;
+        const trace = logId ? ` (log_id: ${logId})` : "";
+        const error = withErrorHint({ message, code });
         this.emit({
           type: "session.turn",
           sessionId: this.id,
           turnId,
           state: "failed",
-          error: { message: message + trace, code },
+          error: { message: error.message + trace, code },
         });
       };
 
@@ -463,6 +471,7 @@ export class Session {
         });
       }
 
+      outcome = "completed";
       this.emit({ type: "session.turn", sessionId: this.id, turnId, state: "completed" });
     } finally {
       this.clearFlushTimer();
@@ -471,6 +480,7 @@ export class Session {
       this.turn = null;
       this.turnInFlight = false;
       this.turnAbort = undefined;
+      timing.finish(this.interrupted ? "canceled" : outcome, turnId, logId);
     }
   }
 
@@ -489,7 +499,7 @@ export class Session {
     this.closed = true;
   }
 
-  private handleProtocolEvent(event: unknown, state: TurnState, turnId: string): void {
+  private handleProtocolEvent(event: unknown, state: TurnState, turnId: string, timing: RequestTiming): void {
     const incomingMessageId = extractTextMessageId(event);
     if (incomingMessageId && state.messageId && incomingMessageId !== state.messageId && state.text) {
       // Contiguous text blocks without an intervening tool call belong to the
@@ -503,8 +513,10 @@ export class Session {
     });
 
     if (state.sessionId && state.sessionId !== previousSessionId) {
+      timing.sessionBound();
       this.rememberSessionId(state.sessionId);
     }
+    if (effect === "text" || (effect === "done" && state.text)) timing.firstText();
 
     for (const toolEvent of extractToolEvents(event)) {
       const key = toolCallKey(toolEvent);

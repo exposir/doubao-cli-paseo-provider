@@ -46,10 +46,11 @@ import {
 } from "./acp-protocol.js";
 import { AcpRuntime, settlesWithin } from "./acp-runtime.js";
 import { AcpTimeline } from "./acp-timeline.js";
-import { DoubaoError, errorPayload } from "./errors.js";
+import { DoubaoError, errorPayload, withErrorHint } from "./errors.js";
 import { MAX_TIMEOUT_MS, requireFreeDisk, type Limits } from "./limits.js";
 import { validatePromptText } from "./prompt.js";
 import { readPersistedSessionId } from "./sessions.js";
+import { RequestTiming } from "./timing.js";
 
 const CANCEL_GRACE_MS = 5000;
 const CANCELLED = { outcome: { outcome: "cancelled" } };
@@ -78,6 +79,7 @@ interface ActiveTurn {
   id: string;
   startup: AbortController;
   timeline: AcpTimeline;
+  timing: RequestTiming;
   completion: Promise<void>;
   deadline?: NodeJS.Timeout;
   stall?: NodeJS.Timeout;
@@ -151,8 +153,9 @@ export class AcpSession {
   }
 
   async open(requestId: string, history: History): Promise<void> {
+    const timing = new RequestTiming("acp", "open");
     await this.exclusive(async () => {
-      await this.ensureRuntime(history, this.shutdown.signal);
+      await this.ensureRuntime(history, this.shutdown.signal, timing);
       this.opened = true;
       this.options.emit({
         type: "session.opened",
@@ -168,7 +171,11 @@ export class AcpSession {
       this.publishConfig();
       this.publishCommands();
       this.publishLostSession();
+    }).catch((error: unknown) => {
+      timing.finish("failed");
+      throw error;
     });
+    timing.finish("completed");
     if (!this.closing) {
       this.options.emit({ type: "session.ready", requestId, sessionId: this.id });
     }
@@ -201,6 +208,7 @@ export class AcpSession {
       id,
       startup: new AbortController(),
       timeline: this.createTimeline(id),
+      timing: new RequestTiming("acp", "prompt"),
       completion: Promise.resolve().then(() => this.runTurn(turn, prompt, preview)),
     };
     this.turn = turn;
@@ -271,6 +279,7 @@ export class AcpSession {
     prompt: ProviderPrompt,
     preview: string,
   ): Promise<void> {
+    const timing = turn.timing;
     let started = false;
     let runtime: AcpRuntime | undefined;
     let state: "completed" | "canceled" | "failed" = "completed";
@@ -282,6 +291,7 @@ export class AcpSession {
       if (turn.stop) throw turn.stop.error ?? new DoubaoError("Turn canceled before start", "DOUBAO_REQUEST_CANCELLED");
     };
     try {
+      timing.phase("disk");
       await requireFreeDisk(this.config.cwd, this.limits.minFreeDiskBytes, {
         signal: turn.startup.signal,
       });
@@ -291,8 +301,9 @@ export class AcpSession {
           `Turn exceeded the ${this.limits.maxTurnMs} ms limit and was stopped`, "TURN_TIMEOUT",
         )), this.limits.maxTurnMs);
       }
-      runtime = await this.ensureRuntime("skip", turn.startup.signal);
+      runtime = await this.ensureRuntime("skip", turn.startup.signal, timing);
       checkAdmission();
+      timing.phase("prepare_prompt");
       const header = this.systemPromptHeader(prompt, preview);
       if (prompt.input.type === "message" && prompt.input.content.some(({ type }) => type === "image")) {
         // mkdtemp adds six ASCII characters. Counting every image also bounds the
@@ -328,7 +339,9 @@ export class AcpSession {
       this.options.emit({ type: "session.turn", sessionId: this.id, turnId: turn.id, state: "started" });
       if (turn.stop) return;
       const sessionId = this.sessionId!;
+      timing.phase("send_prompt");
       const response = runtime.rpc.request("session/prompt", { sessionId, prompt: wireBlocks });
+      timing.phase("wait_text");
       turn.wire = { runtime, sessionId, response };
       this.armStallTimer(turn);
       const result = await response;
@@ -342,7 +355,10 @@ export class AcpSession {
         throw new DoubaoError("Doubao ACP prompt returned an invalid stop reason", "ACP_PROTOCOL_ERROR");
       }
     } catch (error) {
-      if (!started) throw turn.stop?.error ?? error;
+      if (!started) {
+        state = "failed";
+        throw turn.stop?.error ?? error;
+      }
       await this.recoverIfLost(error);
       const payload = errorPayload(error);
       if (payload.code === "DOUBAO_REQUEST_CANCELLED") {
@@ -372,10 +388,11 @@ export class AcpSession {
       turn.timeline.finish(started ? state : undefined);
       this.turn = undefined;
       this.armIdleTimer();
+      timing.finish(state, turn.id);
       if (started) {
         this.options.emit({
           type: "session.turn", sessionId: this.id, turnId: turn.id, state,
-          ...(failure ? { error: errorPayload(failure) } : {}),
+          ...(failure ? { error: withErrorHint(errorPayload(failure)) } : {}),
         });
       }
       if (turn.runtimeFailure) this.publishRuntimeFailure(turn.runtimeFailure);
@@ -630,7 +647,8 @@ export class AcpSession {
     return [{ type: "text", text: header }, ...blocks];
   }
 
-  private async ensureRuntime(history: History, signal: AbortSignal): Promise<AcpRuntime> {
+  private async ensureRuntime(history: History, signal: AbortSignal, timing?: RequestTiming): Promise<AcpRuntime> {
+    timing?.phase("runtime");
     await this.retiring;
     signal.throwIfAborted();
     if (this.runtime) return this.runtime;
@@ -676,6 +694,7 @@ export class AcpSession {
       };
       const options = { signal, timeoutMs: this.options.startupTimeoutMs };
       if (this.bound && this.sessionId) {
+        timing?.phase("session/load");
         const sessionId = this.sessionId;
         try {
           this.loadPhase = history;
@@ -709,11 +728,13 @@ export class AcpSession {
         }
       }
       if (!this.bound) {
+        timing?.phase("session/new");
         await runtime.rpc.newSession(params, options, (id, result) => {
           this.sessionId = id;
           this.updateConfig(result);
         });
       }
+      timing?.phase("configure");
       this.defaults ??= this.configState();
       try {
         await this.applyConfig(runtime, this.selection, signal, true);
@@ -745,6 +766,10 @@ export class AcpSession {
     if (!update) return;
     const turn = this.turn;
     if (turn) this.armStallTimer(turn);
+    if (turn?.wire && update.sessionUpdate === "agent_message_chunk") {
+      const content = asRecord(update.content);
+      if (content?.type === "text" && field(content, "text")) turn.timing.firstText();
+    }
     const timeline = this.loadPhase === "replay" ? this.replay : this.loadPhase || !turn?.wire ? undefined : turn.timeline;
     switch (update.sessionUpdate) {
       case "available_commands_update":
@@ -830,7 +855,7 @@ export class AcpSession {
   }
 
   private publishRuntimeFailure(error: DoubaoError): void {
-    this.options.emit({ type: "session.runtime_failed", sessionId: this.id, error: errorPayload(error) });
+    this.options.emit({ type: "session.runtime_failed", sessionId: this.id, error: withErrorHint(errorPayload(error)) });
   }
 
   private publishCommands(): void {

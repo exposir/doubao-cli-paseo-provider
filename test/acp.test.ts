@@ -299,6 +299,10 @@ rl.on("line", (line) => {
       const text = prompt.map((block) => block.text).join("\n");
       const scenario = text.split("\n")[0];
       if (scenario === "login") return reject(id, -32000, "login_required");
+      if (scenario === "capacity") {
+        chunk(sessionId, "agent_thought_chunk", "private reasoning");
+        return reject(id, -32603, "Too many requests. Please try again later. (error code 710022004)");
+      }
       if (scenario === "busy") return reject(id, -32901, "busy");
       if (scenario === "missing") return reject(id, -32002, "not_found");
       if (scenario === "rpc-canceled") return reject(id, -32800, "requestCancelled");
@@ -2317,14 +2321,44 @@ test("ACP cloud errors preserve ID for login and busy, and reload it after promp
 });
 
 test("ACP startup login_required never falls back or clears the persisted ID", async (t) => {
+  const warn = t.mock.method(console, "warn", () => {});
   const a = await attach(fixture(t));
   await a.connection.send({
     type: "session.open", sessionId: "s", requestId: "login", history: "skip", persistence: saved("needs-login"),
     config: { cwd: a.dir, env: {}, settings: {}, mcpServers: {}, persist: true },
   });
-  assert.equal((await a.event("request.failed")).error.code, "DOUBAO_LOGIN_REQUIRED");
+  const { error } = await a.event("request.failed");
+  assert.equal(error.code, "DOUBAO_LOGIN_REQUIRED");
+  assert.match(error.message, /Run doubao login on the Paseo host/);
+  assert.equal(warn.mock.callCount(), 1);
+  const log = String(warn.mock.calls[0].arguments[0]);
+  assert.match(log, /^\[doubao-provider\] acp open failed .*runtime=\d+ms session\/load=\d+ms$/);
+  assert.ok(!log.includes(a.dir));
   assert.ok(!methods(a.wire()).includes("session/new"));
   assert.ok(!a.events.some(({ type }) => type === "session.persistence"));
+});
+
+test("ACP timing distinguishes cold open, a warm failure before any text, and a reloaded turn", async (t) => {
+  const warn = t.mock.method(console, "warn", () => {});
+  let tick = 0;
+  t.mock.method(performance, "now", () => tick += 10_000);
+  const a = await attach(fixture(t));
+  await a.open();
+  const failed = await a.run("capacity");
+  assert.equal(failed.error?.code, "DOUBAO_INTERNAL_ERROR");
+  assert.match(failed.error?.message ?? "", /Avoid retrying repeatedly/);
+  assert.equal((await a.run("private user message")).state, "completed");
+  assert.equal((await a.run("missing")).error?.code, "DOUBAO_SESSION_NOT_FOUND");
+  assert.equal((await a.run("after reload")).state, "completed");
+
+  const logs = warn.mock.calls.map(({ arguments: args }) => String(args[0]));
+  assert.equal(logs.length, 5);
+  assert.match(logs[0], /acp open completed .*runtime=\d+ms session\/new=\d+ms configure=\d+ms/);
+  assert.match(logs[1], /acp prompt failed .*first_text=none .*disk=\d+ms runtime=\d+ms prepare_prompt=\d+ms send_prompt=\d+ms wait_text=\d+ms$/);
+  assert.match(logs[2], /acp prompt completed .*first_text=10000ms .*wait_text=10000ms stream=\d+ms$/);
+  assert.match(logs[4], /acp prompt completed .*runtime=\d+ms session\/load=\d+ms configure=\d+ms/);
+  assert.doesNotMatch(logs.join("\n"), /private|710022004/);
+  assert.ok(logs.every((line) => !line.includes(a.dir)));
 });
 
 test("ACP runtime crash surfaces buffered stderr in turn and runtime failures, then reloads the saved ID", async (t) => {

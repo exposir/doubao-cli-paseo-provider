@@ -12,7 +12,7 @@ Four layers, cheapest first. Each layer is independently runnable.
 ## Unit
 
 `npm test` cleans `dist/`, compiles with `tsc`, and runs `node --test` over `dist/test/`.
-There are 304 unit tests, including 90 ACP tests, and five live tests skipped by default.
+There are 311 unit tests, including 91 ACP tests, and five live tests skipped by default.
 Launch wrapping and request cancellation are exercised when the SDK advertises them.
 
 | File | Covers |
@@ -23,13 +23,14 @@ Launch wrapping and request cancellation are exercised when the SDK advertises t
 | `sessions.test.ts` | `--list` payload mapping, malformed rows, and both transports' persisted native ID fields |
 | `args.test.ts` | CLI argument order for fresh and resumed turns |
 | `prompt.test.ts` | text, image, uploaded file, GitHub and forge PR/issue formatting, review comments, unknown attachment types |
-| `errors.test.ts` | stderr cleanup, truncation boundaries, error codes |
-| `session.test.ts` | stream-json lifecycle, cross-transport resume, multi-block merging, non-prefix revisions via Paseo delta and turn-collapse simulation, whole-turn UTF-8 budget across tools, bounded pipe drain, interrupts, prompt limits, result errors and `log_id` |
+| `errors.test.ts` | stderr cleanup, truncation boundaries, and hints that preserve provider error codes and original text |
+| `timing.test.ts` | exact total and first-text warning thresholds, fast and canceled requests, phase durations, and trace identifier filtering with a controlled clock |
+| `session.test.ts` | stream-json lifecycle, cross-transport resume, multi-block merging, non-prefix revisions via Paseo delta and turn-collapse simulation, whole-turn UTF-8 budget across tools, bounded pipe drain, interrupts, prompt limits, result errors and `log_id`; fake CLI checks for session binding and result-only first text in timing logs |
 | `provider.test.ts` | registration, version/launch validation, capability negotiation, catalogue and session-list dispatch, unknown sessions (prompt/configure/close), unnegotiated requests, idempotent close, cache keys, concurrency cap and slot release, catalogue failure fallback, session-list limit clamping |
 | `cli.test.ts` | last-protocol-line extraction, auth and version probes, diagnostics, process-group cleanup |
 | `limits.test.ts` | default concurrency and overrides, invalid-value fallback, disk floor, probe timeout and cancellation, UTF-8-safe truncation and bounded buffers |
 | `tools.test.ts` | tool_use/tool_result extraction, shell/read/edit/search mapping, failed calls, thread_id scoping |
-| `acp.test.ts` | ACP v1 over stdio to a fake CLI. Covers readiness, slashes and skills, config, MCP, auth, catalog, listing, launch wrapping, idle reload, cancellation and process cleanup. Verifies prompt checks before image writes, attachment budgets, question choices with commas, approvals and tool-card metadata, replay budgets and system-header removal, independent text budgets and non-text chunk fallbacks |
+| `acp.test.ts` | ACP v1 over stdio to a fake CLI. Covers readiness, slashes and skills, config, MCP, auth, catalog, listing, launch wrapping, idle reload, cancellation and process cleanup. Verifies prompt checks before image writes, attachment budgets, question choices with commas, approvals and tool-card metadata, replay budgets and system-header removal, independent text budgets, non-text chunk fallbacks and timing for cold, warm and reloaded requests |
 | `reaper.test.ts` | Marker ownership, orphan cleanup and process-group termination |
 | `performance.test.ts` | 20k delta reduction stays linear, and the byte cap does not rescan the answer |
 
@@ -45,8 +46,8 @@ DOUBAO_LIVE=0 node --test --experimental-test-coverage \
   --test-coverage-lines=97 --test-coverage-branches=88 dist/test/*.test.js
 ```
 
-On Node 22.23.5 this measured **97.06% lines, 89.39% branches, and 97.24% functions**
-across the compiled server modules. The coverage run passed 304 tests and skipped five live tests.
+On Node 22.23.5 this measured **97.20% lines, 89.69% branches, and 97.31% functions**
+across the compiled server modules. The coverage run passed 311 tests and skipped five live tests.
 
 For each SDK version, use a fresh temporary copy of the source tree (e.g., `/tmp/doubao-sdk-check-*`).
 From inside that copy, set `version` to the SDK version and run:
@@ -59,13 +60,13 @@ npm run typecheck && DOUBAO_LIVE=0 npm test
 ```
 
 Use a per-copy temporary directory for test fixtures and remove the copy once the check finishes.
-Each matrix run discovered 309 tests and passed type checking.
+Each matrix run discovered 316 tests and passed type checking.
 
 | `@getpaseo/plugin` | Passed | Failed | Skipped |
 | --- | ---: | ---: | ---: |
-| 0.15.0 | 303 | 0 | 6 |
-| 0.17.6 | 304 | 0 | 5 |
-| 0.18.1 | 304 | 0 | 5 |
+| 0.15.0 | 310 | 0 | 6 |
+| 0.17.6 | 311 | 0 | 5 |
+| 0.18.1 | 311 | 0 | 5 |
 
 All three skip five live tests. SDK 0.15.0 also skips the `request.cancel` test.
 
