@@ -119,7 +119,7 @@ doubao model list --output-format json
 | --- | --- | --- |
 | `maxConcurrentTurns` | 2 | 两种传输及所有连接共用上限，超出时返回 `TOO_MANY_TURNS` |
 | `maxTurnMs` | 30 分钟 | 终止本轮，`TURN_TIMEOUT` |
-| `stallTimeoutMs` | 5 分钟 | 无输出则终止，返回 `TURN_STALLED`。ACP 等待审批时暂停停滞计时 |
+| `stallTimeoutMs` | 10 分钟 | 无输出则终止，返回 `TURN_STALLED`（高于豆包自身 5 分钟工具等待上限）。ACP 等待审批时暂停停滞计时 |
 | `idleRuntimeMs`（ACP） | 5 分钟 | 回收空闲 CLI 进程，下次发消息或改配置时自动恢复 |
 | `maxAssistantBytes` | 4 MiB | 在 UTF-8 边界截断并标记，ACP 的回复和思考共用上限 |
 | `maxStderrBytes` | 64 KiB | 错误详情截断并标记 |

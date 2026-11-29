@@ -15,6 +15,8 @@ test("resolveLimits merges overrides over the defaults", () => {
   assert.equal(limits.maxConcurrentTurns, 1);
   assert.equal(limits.maxTurnMs, 0);
   assert.equal(limits.maxStderrBytes, DEFAULT_LIMITS.maxStderrBytes);
+  // Keep outer stall watchdog strictly above Doubao CLI's 300 s tool wait timeout.
+  assert.ok(DEFAULT_LIMITS.stallTimeoutMs > 5 * 60_000);
 });
 
 test("resolveLimits rejects negative, NaN and infinite values", () => {

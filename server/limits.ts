@@ -28,7 +28,9 @@ export interface Limits {
 export const DEFAULT_LIMITS: Limits = {
   maxConcurrentTurns: 2,
   maxTurnMs: 30 * 60_000,
-  stallTimeoutMs: 5 * 60_000,
+  // Must exceed Doubao CLI's own 300 s sandbox tool wait timeout so long tools
+  // return control to the model instead of racing our stall watchdog.
+  stallTimeoutMs: 10 * 60_000,
   idleRuntimeMs: 5 * 60_000,
   maxAssistantBytes: 4 * 1024 * 1024,
   maxStderrBytes: 64 * 1024,

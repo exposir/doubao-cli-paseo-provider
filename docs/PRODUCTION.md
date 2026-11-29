@@ -40,7 +40,7 @@ external cleanup or quotas for long-lived workspaces.
 | --- | --- | --- |
 | `maxConcurrentTurns` | 2 | `DOUBAO_PASEO_MAX_TURNS` |
 | `maxTurnMs` | 30 min | `DOUBAO_PASEO_MAX_TURN_MS` |
-| `stallTimeoutMs` | 5 min | `DOUBAO_PASEO_STALL_MS` |
+| `stallTimeoutMs` | 10 min | `DOUBAO_PASEO_STALL_MS` |
 | `idleRuntimeMs` (ACP only) | 5 min | `DOUBAO_PASEO_IDLE_MS` |
 | `maxAssistantBytes` | 4 MiB | `DOUBAO_PASEO_MAX_TEXT_BYTES` |
 | `maxStderrBytes` | 64 KiB | `DOUBAO_PASEO_MAX_STDERR_BYTES` |
@@ -106,7 +106,7 @@ CLI supplied it. ACP crash and startup failures include buffered CLI stderr.
 ```
 [doubao-provider] assistant output truncated at 4194304 bytes (session ...)
 [doubao-provider] turn ... exceeded 1800000 ms and was stopped (session ...)
-[doubao-provider] turn ... produced no output for 300000 ms (session ...)
+[doubao-provider] turn ... produced no output for 600000 ms (session ...)
 [doubao-provider] refusing turn: 2 running, limit 2
 [doubao-provider] refusing turn in /path: 120 MB free, 512 MB required
 [doubao-provider] reaped N stale child process(es) from a previous daemon

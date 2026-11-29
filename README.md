@@ -121,7 +121,7 @@ the host's disk with it.
 | --- | --- | --- |
 | `maxConcurrentTurns` | 2 | shared across both transports and all connections. Extra prompts fail with `TOO_MANY_TURNS` |
 | `maxTurnMs` | 30 min | turn stops with `TURN_TIMEOUT` |
-| `stallTimeoutMs` | 5 min | silent turn stops with `TURN_STALLED`. ACP pauses this timer while approval is pending |
+| `stallTimeoutMs` | 10 min | silent turn stops with `TURN_STALLED` (strictly above Doubao's 5 min tool wait). ACP pauses this timer while approval is pending |
 | `idleRuntimeMs` (ACP) | 5 min | idle CLI process exits. The session reconnects on the next prompt or configuration change |
 | `maxAssistantBytes` | 4 MiB | output is cut at a UTF-8 boundary and marked. ACP counts replies and reasoning together |
 | `maxStderrBytes` | 64 KiB | error detail is cut and marked |
