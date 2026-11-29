@@ -28,6 +28,7 @@ import {
   type ProviderLaunch,
   type ProviderPersistence,
   type ProviderPrompt,
+  type ProviderTimelineItem,
 } from "@getpaseo/plugin/server/provider";
 import { createDoubaoAcpProvider } from "../server/acp.js";
 import {
@@ -1238,7 +1239,7 @@ test("ACP load can outlive its idle deadline while the matching session replays 
   const a = await attach(fixture(t, { FAKE_LOAD_PROGRESS: "1" }), { startupTimeoutMs: 400 });
   await a.open("s", { persistence: saved("old"), history: "replay" });
   assert.ok(a.events.some((event) => event.type === "timeline.item"
-    && event.item.type === "assistant_message" && event.item.text === "page 6"));
+    && event.item.type === "assistant_message" && event.item.text.includes("page 6")));
 
   const other = await attach(fixture(t, {
     FAKE_LOAD_PROGRESS: "1", FAKE_WRONG_LOAD_ID: "other",
@@ -2289,4 +2290,141 @@ test("ACP mode and config option notifications update the provider state", async
   await a.run("config-notify");
   const { config } = await a.event("session.config", ({ config }) => config.mode === "plan" && config.thinkingOption === "low");
   assert.equal(config.model, "m1");
+});
+
+test("AcpTimeline coalesces contiguous multi-block assistant replies while splitting tools, revisions, and user turns", () => {
+  const items: ProviderTimelineItem[] = [];
+  const timeline = new AcpTimeline("turn-1", 1024, 1024, (item) => items.push(item));
+
+  // Contiguous reply body + trailing disclaimer (Doubao emits distinct messageId per block).
+  timeline.update({
+    sessionUpdate: "agent_message_chunk",
+    messageId: "63367205801555458:cb1af341",
+    content: { type: "text", text: "以下是今日要闻。" },
+  });
+  // Malformed tool update without toolCallId must not split the active reply.
+  timeline.update({ sessionUpdate: "tool_call_update", status: "completed" });
+  timeline.update({
+    sessionUpdate: "agent_message_chunk",
+    messageId: "63367205801555458:63388644",
+    content: { type: "text", text: "> 本回答由AI生成，仅供参考。" },
+  });
+  timeline.update({
+    sessionUpdate: "agent_message_chunk",
+    messageId: "63367205801555458:63388644",
+    content: { type: "text", text: "请仔细甄别。" },
+  });
+  timeline.finish();
+
+  assert.equal(items.length, 1);
+  assert.equal(items[0].type, "assistant_message");
+  assert.equal(items[0].messageId, "63367205801555458:cb1af341");
+  assert.equal(items[0].text, "以下是今日要闻。\n\n> 本回答由AI生成，仅供参考。请仔细甄别。");
+
+  // Single trailing newline becomes \n\n without tripling; existing \n\n stays intact.
+  items.length = 0;
+  timeline.update({
+    sessionUpdate: "agent_message_chunk",
+    messageId: "m:1",
+    content: { type: "text", text: "Line 1\n" },
+  });
+  timeline.update({
+    sessionUpdate: "agent_message_chunk",
+    messageId: "m:2",
+    content: { type: "text", text: "Line 2\n\n" },
+  });
+  timeline.update({
+    sessionUpdate: "agent_message_chunk",
+    messageId: "m:3",
+    content: { type: "text", text: "Line 3" },
+  });
+  timeline.finish();
+  assert.equal(items.length, 1);
+  assert.equal(items[0].type, "assistant_message");
+  assert.equal(items[0].text, "Line 1\n\nLine 2\n\nLine 3");
+
+  // In-place revision (`id` -> `id/1`) splits instead of duplicating the draft.
+  items.length = 0;
+  timeline.update({
+    sessionUpdate: "agent_message_chunk",
+    messageId: "m:blk",
+    content: { type: "text", text: "draft" },
+  });
+  timeline.update({
+    sessionUpdate: "agent_message_chunk",
+    messageId: "m:blk/1",
+    content: { type: "text", text: "rewritten" },
+  });
+  timeline.finish();
+  assert.deepEqual(
+    items.map((item) => (item.type === "assistant_message" ? [item.messageId, item.text] : [])),
+    [["m:blk", "draft"], ["m:blk/1", "rewritten"]],
+  );
+
+  // Intervening tool call splits intermediate commentary from the final reply,
+  // and distinct replayed user messages stay separate.
+  items.length = 0;
+  timeline.update({ sessionUpdate: "user_message_chunk", messageId: "u1", content: { type: "text", text: "q1" } }, true);
+  timeline.update({ sessionUpdate: "user_message_chunk", messageId: "u2", content: { type: "text", text: "q2" } }, true);
+  timeline.update({ sessionUpdate: "agent_message_chunk", messageId: "a1", content: { type: "text", text: "checking" } }, true);
+  timeline.update({ sessionUpdate: "tool_call", toolCallId: "t1", title: "Search", status: "completed" }, true);
+  timeline.update({ sessionUpdate: "agent_message_chunk", messageId: "a2", content: { type: "text", text: "result" } }, true);
+  timeline.finish();
+  assert.deepEqual(
+    items.map((item) => (
+      item.type === "user_message" || item.type === "assistant_message"
+        ? `${item.type}:${item.text}`
+        : item.type
+    )),
+    ["user_message:q1", "user_message:q2", "assistant_message:checking", "tool_call", "assistant_message:result"],
+  );
+});
+
+test("ACP accepts a prompt submitted synchronously inside the session.ready callback", async (t) => {
+  const a = await attach(fixture(t));
+  let sentPrompt = false;
+  a.connection.onEvent((event) => {
+    if (event.type === "session.ready" && !sentPrompt) {
+      sentPrompt = true;
+      void a.connection.send(prompt("immediate", event.sessionId));
+    }
+  });
+  await a.connection.send({
+    type: "session.open", sessionId: "s", requestId: "open", history: "skip",
+    config: { cwd: a.dir, env: {}, settings: {}, mcpServers: {}, persist: true },
+  });
+  const result = await a.event("session.prompt_result");
+  assert.equal(result.result.type, "turn");
+  const terminal = await a.event("session.turn", ({ state }) => state === "completed");
+  assert.equal(terminal.state, "completed");
+});
+
+test("AcpTimeline sanitizes streamed leaked interaction_ask tags monotonically without mutating earlier flushes", () => {
+  const items: ProviderTimelineItem[] = [];
+  const timeline = new AcpTimeline("turn-ask", 4096, 1024, (item) => items.push(item));
+
+  timeline.update({
+    sessionUpdate: "agent_message_chunk",
+    messageId: "m:1",
+    content: { type: "text", text: "扫描完毕。\n\n<inter" },
+  });
+  timeline.flush();
+  assert.equal(items.length, 1);
+  assert.equal(items[0].type, "assistant_message");
+  assert.equal(items[0].text, "扫描完毕。\n\n");
+
+  timeline.update({
+    sessionUpdate: "agent_message_chunk",
+    messageId: "m:1",
+    content: {
+      type: "text",
+      text: 'action_ask>{"questions":[{"display_message":"要我清理哪些？","options":[{"label":"清掉缓存","description":"安全"}]}]}</interaction_ask>',
+    },
+  });
+  timeline.finish();
+
+  const final = items.at(-1);
+  assert.ok(final && final.type === "assistant_message");
+  assert.ok(final.text.startsWith(items[0].text));
+  assert.equal(final.text, "扫描完毕。\n\n**要我清理哪些？**\n\n- **清掉缓存** — 安全");
 });

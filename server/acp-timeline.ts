@@ -1,6 +1,7 @@
 import type { ProviderTimelineItem } from "@getpaseo/plugin/server/provider";
 import { asRecord, buildAcpToolItem, field, records } from "./acp-protocol.js";
 import { truncateUtf8 } from "./limits.js";
+import { InteractionAskSanitizer } from "./sanitize.js";
 
 type ToolItem = Extract<ProviderTimelineItem, { type: "tool_call" }>;
 type TextKind = "user_message" | "assistant_message" | "reasoning";
@@ -23,7 +24,14 @@ export class AcpTimeline {
   private assistantTruncated = false;
   private userTruncated = false;
   private flushTimer?: NodeJS.Timeout;
-  private text?: { kind: TextKind; messageId?: string; id: string; value: string };
+  private text?: {
+    kind: TextKind;
+    messageId?: string;
+    lastMessageId?: string;
+    id: string;
+    value: string;
+    sanitizer?: InteractionAskSanitizer;
+  };
   private readonly tools = new Map<string, { raw: Update; item: ToolItem }>();
 
   constructor(
@@ -42,9 +50,9 @@ export class AcpTimeline {
     }
 
     if (type === "tool_call" || type === "tool_call_update") {
-      this.endText();
       const callId = field(update, "toolCallId");
       if (!callId) return;
+      this.endText();
       const previous = this.tools.get(callId)?.raw;
       const raw = { ...previous, ...update };
       if (update.content !== undefined && !records(update.content).some((block) => block.type === "diff")) {
@@ -98,6 +106,10 @@ export class AcpTimeline {
   }
 
   private endText(): void {
+    if (this.text?.sanitizer) {
+      const rest = this.text.sanitizer.finish();
+      if (rest) this.appendSettled(this.text.kind, rest);
+    }
     this.flush();
     this.text = undefined;
   }
@@ -107,15 +119,53 @@ export class AcpTimeline {
     const chunk = content?.type === "text" ? field(content, "text") : undefined;
     if (!chunk) return;
     const messageId = field(update, "messageId", "message_id");
-    if (kind !== this.text?.kind || messageId !== this.text?.messageId) this.endText();
+    let separator = "";
+    if (this.text) {
+      const sameKind = kind === this.text.kind;
+      const sameBlock = messageId === this.text.lastMessageId;
+      // Contiguous assistant/reasoning blocks with distinct ids (for example a reply
+      // body followed immediately by a disclaimer block) belong to one timeline item
+      // so turn-collapsing UIs do not hide the body behind the trailing block.
+      const split = !sameKind
+        || (kind === "user_message" && !sameBlock)
+        || isTextRevision(this.text.lastMessageId, messageId);
+      if (split) {
+        this.endText();
+      } else if (!sameBlock) {
+        if (this.text.sanitizer) {
+          const rest = this.text.sanitizer.finish();
+          if (rest) this.appendSettled(kind, rest);
+        }
+        separator = blockSeparator(this.text.value, chunk);
+        this.text.lastMessageId = messageId;
+      }
+    }
 
+    const user = kind === "user_message";
+    if (user ? this.userTruncated : this.assistantTruncated) return;
+    this.text ??= {
+      kind,
+      messageId,
+      lastMessageId: messageId,
+      id: `${kind}:${this.scope}:${++this.sequence}`,
+      value: "",
+      sanitizer: kind === "assistant_message" ? new InteractionAskSanitizer() : undefined,
+    };
+    const raw = separator + chunk;
+    const settled = this.text.sanitizer ? this.text.sanitizer.push(raw) : raw;
+    if (!settled) return;
+    this.appendSettled(kind, settled);
+  }
+
+  private appendSettled(kind: TextKind, piece: string): void {
+    if (!this.text || !piece) return;
     const user = kind === "user_message";
     if (user ? this.userTruncated : this.assistantTruncated) return;
     const max = user ? this.maxUserBytes : this.maxAssistantBytes;
     const used = user ? this.userBytes : this.assistantBytes;
-    const bytes = Buffer.byteLength(chunk);
+    const bytes = Buffer.byteLength(piece);
     const truncated = max > 0 && used + bytes > max;
-    const text = truncated ? truncateUtf8(chunk, max - used) + "\n[truncated]" : chunk;
+    const text = truncated ? truncateUtf8(piece, max - used) + "\n[truncated]" : piece;
     if (user) {
       this.userBytes += bytes;
       this.userTruncated = truncated;
@@ -123,9 +173,27 @@ export class AcpTimeline {
       this.assistantBytes += bytes;
       this.assistantTruncated = truncated;
     }
-    this.text ??= { kind, messageId, id: `${kind}:${this.scope}:${++this.sequence}`, value: "" };
     this.text.value += text;
     this.version += 1;
     this.flushTimer ??= setTimeout(() => this.flush(), TEXT_FLUSH_MS);
   }
+}
+
+function revisionBase(id: string): { base: string; revision: number } {
+  const match = /^(.*)\/([1-9]\d*)$/.exec(id);
+  return match ? { base: match[1], revision: Number(match[2]) } : { base: id, revision: 0 };
+}
+
+function isTextRevision(previous: string | undefined, next: string | undefined): boolean {
+  if (!previous || !next || previous === next) return false;
+  const prev = revisionBase(previous);
+  const curr = revisionBase(next);
+  return prev.base === curr.base && curr.revision > prev.revision;
+}
+
+function blockSeparator(previous: string, next: string): string {
+  if (!previous || !next) return "";
+  if (previous.endsWith("\n\n") || next.startsWith("\n\n")) return "";
+  if (previous.endsWith("\n") || next.startsWith("\n")) return "\n";
+  return "\n\n";
 }

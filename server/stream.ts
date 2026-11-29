@@ -12,6 +12,7 @@
 
 import { StringDecoder } from "node:string_decoder";
 import { truncateUtf8 } from "./limits.js";
+import { InteractionAskSanitizer, sanitizeAssistantText } from "./sanitize.js";
 
 export interface PermissionDenial {
   toolName?: string;
@@ -23,6 +24,12 @@ export interface TurnState {
   sessionId: string | null;
   /** Active assistant message id when the CLI supplies one. */
   messageId: string | null;
+  /** Earlier contiguous blocks already committed into the active assistant segment. */
+  committedText: string;
+  /** Text of the currently streaming block before joining with committedText. */
+  blockText: string;
+  /** Streaming-safe sanitizer for the active assistant text block. */
+  sanitizer: InteractionAskSanitizer;
   /** Text accumulated from stream deltas, replaced by the authoritative assistant message. */
   text: string;
   /** Byte length of `text`, maintained incrementally so caps stay O(chunk). */
@@ -54,6 +61,9 @@ export function createTurnState(): TurnState {
   return {
     sessionId: null,
     messageId: null,
+    committedText: "",
+    blockText: "",
+    sanitizer: new InteractionAskSanitizer(),
     text: "",
     byteLength: 0,
     version: 0,
@@ -67,12 +77,32 @@ export function createTurnState(): TurnState {
   };
 }
 
-/** Reset the active assistant text buffer when a new message begins within the same turn. */
+/** Reset the active assistant text buffer when a new message begins after a tool boundary. */
 export function resetMessageBuffer(state: TurnState, messageId: string | null): void {
   state.messageId = messageId;
+  state.committedText = "";
+  state.blockText = "";
+  state.sanitizer.reset();
   state.text = "";
   state.byteLength = 0;
   state.truncated = false;
+}
+
+/** Flush any buffered partial `<interaction_ask>` tail before finalizing a block or turn. */
+export function flushMessageSanitizer(state: TurnState, maxTextBytes = 0): boolean {
+  const rest = state.sanitizer.finish();
+  if (!rest) return false;
+  state.blockText += rest;
+  return appendText(state, rest, maxTextBytes);
+}
+
+/** Commit the active block so the next contiguous block joins onto the same assistant item. */
+export function commitMessageBlock(state: TurnState, nextMessageId: string, maxTextBytes = 0): void {
+  flushMessageSanitizer(state, maxTextBytes);
+  state.committedText = state.text;
+  state.blockText = "";
+  state.sanitizer.reset();
+  state.messageId = nextMessageId;
 }
 
 /** Return the assistant message id carried by a text-bearing event, if any. */
@@ -205,16 +235,32 @@ export function applyStreamEvent(
       if (typeof record.message_id === "string" && record.message_id && !state.messageId) {
         state.messageId = record.message_id;
       }
-      return appendText(state, delta.text, maxBytes) ? "text" : "none";
+      const separator = state.blockText.length === 0 && state.committedText
+        ? blockSeparator(state.committedText, delta.text)
+        : "";
+      const settled = state.sanitizer.push(separator + delta.text);
+      if (!settled) return "none";
+      state.blockText += separator && settled.startsWith(separator)
+        ? settled.slice(separator.length)
+        : settled;
+      return appendText(state, settled, maxBytes) ? "text" : "none";
     }
 
     case "assistant": {
       const message = asRecord(record.message);
       if (!message) break;
-      const text = textFromContent(message.content);
-      if (text) {
+      const rawText = textFromContent(message.content);
+      if (rawText) {
+        const text = sanitizeAssistantText(rawText);
         if (typeof message.id === "string" && message.id && !state.messageId) {
           state.messageId = message.id;
+        }
+        state.sanitizer.reset();
+        state.blockText = text;
+        if (state.committedText) {
+          if (state.truncated) return "none";
+          const full = `${state.committedText}${blockSeparator(state.committedText, text)}${text}`;
+          return replaceText(state, full, maxBytes) ? "text" : "none";
         }
         return replaceText(state, text, maxBytes) ? "text" : "none";
       }
@@ -233,9 +279,13 @@ export function applyStreamEvent(
         state.errorCode = extractResultErrorCode(record);
         return "error";
       }
-      const text = textFromResult(record.result);
-      if (text) {
-        replaceText(state, text, maxBytes);
+      flushMessageSanitizer(state, maxBytes);
+      const rawText = textFromResult(record.result);
+      if (rawText) {
+        const text = sanitizeAssistantText(rawText);
+        if (!(state.committedText && text.trim() === state.blockText.trim())) {
+          replaceText(state, text, maxBytes);
+        }
         state.finalText = state.text;
       }
       return "done";
@@ -243,6 +293,13 @@ export function applyStreamEvent(
   }
 
   return state.sessionId ? "session" : "none";
+}
+
+function blockSeparator(previous: string, next: string): string {
+  if (!previous || !next) return "";
+  if (previous.endsWith("\n\n") || next.startsWith("\n\n")) return "";
+  if (previous.endsWith("\n") || next.startsWith("\n")) return "\n";
+  return "\n\n";
 }
 
 function appendText(state: TurnState, text: string, maxBytes: number): boolean {

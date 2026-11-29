@@ -25,8 +25,10 @@ import { readPersistedSessionId } from "./sessions.js";
 import {
   NdjsonParser,
   applyStreamEvent,
+  commitMessageBlock,
   createTurnState,
   extractTextMessageId,
+  flushMessageSanitizer,
   resetMessageBuffer,
   type TurnState,
 } from "./stream.js";
@@ -480,15 +482,10 @@ export class Session {
 
   private handleProtocolEvent(event: unknown, state: TurnState, turnId: string): void {
     const incomingMessageId = extractTextMessageId(event);
-    if (incomingMessageId && state.messageId && incomingMessageId !== state.messageId) {
-      // A new assistant message started (e.g. after a tool call): finalize the previous
-      // timeline item so multi-step replies do not overwrite or concatenate onto each other.
-      this.clearFlushTimer();
-      this.flushText(true);
-      resetMessageBuffer(state, incomingMessageId);
-      this.assistantMessageSeq += 1;
-      this.lastEmittedBytes = 0;
-      this.lastEmitAt = 0;
+    if (incomingMessageId && state.messageId && incomingMessageId !== state.messageId && state.text) {
+      // Contiguous text blocks without an intervening tool call belong to the
+      // same assistant message so turn-collapsing UIs keep the full reply visible.
+      commitMessageBlock(state, incomingMessageId, this.limits.maxAssistantBytes);
     }
 
     const previousSessionId = state.sessionId;
@@ -503,6 +500,14 @@ export class Session {
     for (const toolEvent of extractToolEvents(event)) {
       const key = toolCallKey(toolEvent);
       if (toolEvent.kind === "call") {
+        if (state.text) {
+          this.clearFlushTimer();
+          this.flushText(true);
+          resetMessageBuffer(state, null);
+          this.assistantMessageSeq += 1;
+          this.lastEmittedBytes = 0;
+          this.lastEmitAt = 0;
+        }
         this.toolCalls.set(key, toolEvent);
         this.emitTool(toolEvent);
 
@@ -608,6 +613,7 @@ export class Session {
     const state = this.turn;
     const turnId = this.turnId;
     if (!state || !turnId) return;
+    if (force) flushMessageSanitizer(state, this.limits.maxAssistantBytes);
     if (state.version === this.lastEmittedVersion) return;
     if (!state.text) return;
 

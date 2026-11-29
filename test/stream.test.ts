@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   NdjsonParser,
   applyStreamEvent,
+  commitMessageBlock,
   createTurnState,
   extractTextMessageId,
   resetMessageBuffer,
@@ -316,6 +317,45 @@ test("extractTextMessageId ignores tool-only assistant events and resetMessageBu
   assert.equal(state.text, "");
   assert.equal(state.byteLength, 0);
   assert.equal(state.version, 3);
+});
+
+test("commitMessageBlock joins contiguous blocks with clean paragraph separation and preserves truncation", () => {
+  const state = createTurnState();
+  applyStreamEvent(state, {
+    type: "assistant",
+    message: { id: "m:1", content: [{ type: "text", text: "Body\n" }] },
+  });
+  commitMessageBlock(state, "m:2");
+  applyStreamEvent(state, {
+    type: "stream_event",
+    message_id: "m:2",
+    event: { type: "content_block_delta", delta: { type: "text_delta", text: "> Disclaimer" } },
+  });
+  assert.equal(state.text, "Body\n\n> Disclaimer");
+
+  applyStreamEvent(state, {
+    type: "assistant",
+    message: { id: "m:2", content: [{ type: "text", text: "> Disclaimer" }] },
+  });
+  assert.equal(state.text, "Body\n\n> Disclaimer");
+
+  // Authoritative second block respects a prior truncation cap.
+  const capped = createTurnState();
+  applyStreamEvent(
+    capped,
+    { type: "assistant", message: { id: "m:1", content: [{ type: "text", text: "0123456789" }] } },
+    { maxTextBytes: 5 },
+  );
+  commitMessageBlock(capped, "m:2");
+  assert.equal(
+    applyStreamEvent(
+      capped,
+      { type: "assistant", message: { id: "m:2", content: [{ type: "text", text: "more" }] } },
+      { maxTextBytes: 5 },
+    ),
+    "none",
+  );
+  assert.equal(capped.truncated, true);
 });
 
 test("the assistant message is truncated on a UTF-8 boundary", () => {

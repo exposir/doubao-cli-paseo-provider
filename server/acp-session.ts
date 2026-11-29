@@ -148,8 +148,8 @@ export class AcpSession {
     };
   }
 
-  open(requestId: string, history: History): Promise<void> {
-    return this.exclusive(async () => {
+  async open(requestId: string, history: History): Promise<void> {
+    await this.exclusive(async () => {
       await this.ensureRuntime(history, this.shutdown.signal);
       this.opened = true;
       this.options.emit({
@@ -166,8 +166,10 @@ export class AcpSession {
       this.publishConfig();
       this.publishCommands();
       this.publishLostSession();
-      this.options.emit({ type: "session.ready", requestId, sessionId: this.id });
     });
+    if (!this.closing) {
+      this.options.emit({ type: "session.ready", requestId, sessionId: this.id });
+    }
   }
 
   configure(changes: ProviderConfigChanges): Promise<void> {

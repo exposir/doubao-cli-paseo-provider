@@ -334,6 +334,50 @@ test("multi-message turns with tool calls emit distinct assistant items in order
   assert.equal(messages[1].text, "Answer: 42");
 });
 
+test("contiguous multi-block replies without intervening tool calls coalesce into one assistant item", async () => {
+  const cli = fakeCli(
+    [
+      `printf '%s\\n' '{"type":"system","session_id":"sess-1"}'`,
+      `printf '%s\\n' '{"type":"assistant","message":{"id":"m:tool_use:t1","content":[{"type":"tool_use","id":"t1","name":"Search","input":{"q":"news"}}]}}'`,
+      `printf '%s\\n' '{"type":"user","message":{"id":"m:tool_result:t1","content":[{"type":"tool_result","tool_use_id":"t1","is_error":false,"content":[{"type":"text","text":"ok"}]}]}}'`,
+      `printf '%s\\n' '{"type":"stream_event","message_id":"m:body","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"以下是今日要闻。"}}}'`,
+      `printf '%s\\n' '{"type":"assistant","message":{"id":"m:body","content":[{"type":"text","text":"以下是今日要闻。"}]}}'`,
+      `printf '%s\\n' '{"type":"stream_event","message_id":"m:disclaimer","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"> 本回答由AI生成，仅供参考。"}}}'`,
+      `printf '%s\\n' '{"type":"assistant","message":{"id":"m:disclaimer","content":[{"type":"text","text":"> 本回答由AI生成，仅供参考。"}]}}'`,
+      `printf '%s\\n' '{"type":"result","subtype":"success","is_error":false,"message_id":"m:disclaimer","result":{"type":"text","content":"> 本回答由AI生成，仅供参考。"}}'`,
+    ].join("\n"),
+  );
+  const events: ProviderEvent[] = [];
+  const session = createSession(cli, cli.dir, events);
+
+  await session.prompt(prompt());
+
+  const messages = assistantMessages(events);
+  const distinctIds = new Set(messages.map((message) => message.id));
+  assert.equal(distinctIds.size, 1);
+  assert.equal(messages.at(-1)?.text, "以下是今日要闻。\n\n> 本回答由AI生成，仅供参考。");
+});
+
+test("stream-json sanitizes leaked interaction_ask tags across deltas and final snapshots", async () => {
+  const tag = `<interaction_ask>{"questions":[{"display_message":"继续吗？","options":[{"label":"继续","description":"执行清理"}]}]}</interaction_ask>`;
+  const cli = fakeCli(
+    [
+      `printf '%s\\n' '{"type":"system","session_id":"sess-1"}'`,
+      `printf '%s\\n' '{"type":"stream_event","message_id":"m1","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"扫描完成。\\n\\n<inter"}}}'`,
+      `printf '%s\\n' '{"type":"stream_event","message_id":"m1","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"action_ask>{\\"questions\\":[{\\"display_message\\":\\"继续吗？\\",\\"options\\":[{\\"label\\":\\"继续\\",\\"description\\":\\"执行清理\\"}]}]}</interaction_ask>"}}}'`,
+      `printf '%s\\n' '${JSON.stringify({ type: "assistant", message: { id: "m1", content: [{ type: "text", text: `扫描完成。\n\n${tag}` }] } })}'`,
+      `printf '%s\\n' '${JSON.stringify({ type: "result", subtype: "success", is_error: false, message_id: "m1", result: { type: "text", content: `扫描完成。\n\n${tag}` } })}'`,
+    ].join("\n"),
+  );
+  const events: ProviderEvent[] = [];
+  const session = createSession(cli, cli.dir, events);
+
+  await session.prompt(prompt());
+
+  const messages = assistantMessages(events);
+  assert.equal(messages.at(-1)?.text, "扫描完成。\n\n**继续吗？**\n\n- **继续** — 执行清理");
+});
+
 test("a silent success produces a readable placeholder instead of an empty message", async () => {
   const cli = fakeCli(
     [
