@@ -433,6 +433,8 @@ export class AcpSession {
       reply.result(CANCELLED);
       return;
     }
+    const tool = asRecord(params.toolCall);
+    if (tool) turn.timeline.rememberTool(tool);
     const request = buildAcpPermissionRequest(randomUUID(), params, actions);
     this.pendingPermissions.set(request.id, { actions, reply });
     clearTimeout(turn.stall);

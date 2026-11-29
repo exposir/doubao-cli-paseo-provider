@@ -13,6 +13,30 @@ type TimelineOptions = {
   maxReplayBytes?: number;
 };
 
+function mergeToolCall(previous: Update | undefined, update: Update | undefined): Update {
+  if (!previous || !update) return { ...previous, ...update };
+  const raw = { ...previous, ...update };
+  const input = asRecord(update.rawInput);
+  if (input) raw.rawInput = { ...asRecord(previous.rawInput), ...input };
+  else if (update.rawInput == null) raw.rawInput = previous.rawInput;
+
+  const locations = new Map<string, Update>();
+  for (const location of [...records(previous.locations), ...records(update.locations)]) {
+    locations.set(JSON.stringify([location.path, location.line]), location);
+  }
+  raw.locations = [...locations.values()];
+
+  const content = records(update.content);
+  const existing = records(previous.content);
+  if (!content.length) raw.content = existing;
+  else {
+    // Text and diff snapshots can arrive in separate updates.
+    const updatedTypes = new Set(content.map(({ type }) => type));
+    raw.content = [...existing.filter(({ type }) => !updatedTypes.has(type)), ...content];
+  }
+  return raw;
+}
+
 const TEXT_FLUSH_MS = 80;
 const MAX_DEFAULT_REPLAY_BYTES = 16 * 1024 * 1024;
 const TEXT_KINDS = new Map<string, TextKind>([
@@ -48,7 +72,7 @@ export class AcpTimeline {
     replayPrefixResolved?: boolean;
     replayPrefixBuffer?: string;
   };
-  private readonly tools = new Map<string, { raw: Update; item: ToolItem }>();
+  private readonly tools = new Map<string, { raw: Update; item?: ToolItem }>();
 
   constructor(
     private readonly scope: string,
@@ -59,6 +83,13 @@ export class AcpTimeline {
   ) {
     this.replayUserPrefix = options.replayUserPrefix;
     this.maxReplayBytes = options.maxReplayBytes ?? defaultReplayBytes(maxAssistantBytes, maxUserBytes);
+  }
+
+  rememberTool(call: Update): void {
+    const callId = field(call, "toolCallId");
+    if (!callId) return;
+    const previous = this.tools.get(callId);
+    this.tools.set(callId, { raw: mergeToolCall(call, previous?.raw), item: previous?.item });
   }
 
   update(update: Update, replay = false): void {
@@ -74,12 +105,7 @@ export class AcpTimeline {
       const callId = field(update, "toolCallId");
       if (!callId) return;
       this.endText();
-      const previous = this.tools.get(callId)?.raw;
-      const raw = { ...previous, ...update };
-      if (update.content !== undefined && !records(update.content).some((block) => block.type === "diff")) {
-        const diffs = records(previous?.content).filter((block) => block.type === "diff");
-        if (diffs.length > 0) raw.content = [...diffs, ...records(update.content)];
-      }
+      const raw = mergeToolCall(this.tools.get(callId)?.raw, update);
       const item = buildAcpToolItem(raw, `tool:${this.scope}:${callId}`);
       this.tools.set(callId, { raw, item });
       this.publish(item);
@@ -105,7 +131,7 @@ export class AcpTimeline {
     this.endText();
     if (state) {
       for (const { item } of this.tools.values()) {
-        if (item.status !== "running") continue;
+        if (item?.status !== "running") continue;
         if (state === "failed") {
           this.publish({ ...item, status: "failed", error: { message: "Doubao turn failed" } });
         } else {

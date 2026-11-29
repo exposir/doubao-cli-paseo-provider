@@ -548,15 +548,21 @@ export function buildAcpToolItem(call: RpcObject, id: string): ToolItem {
   });
   const blocks = records(call.content);
   const contentText = blocks.flatMap((block) => {
-    const content = asRecord(block.content);
-    return content?.type === "text" && typeof content.text === "string" ? [content.text] : [];
+    const content = block.type === "text" ? block : asRecord(block.content);
+    const text = content?.type === "text" ? field(content, "text") : undefined;
+    return text?.trim() ? [text] : [];
   }).join("\n");
   const output = capToolText(contentText || outputText(call.rawOutput));
   const diff = blocks.find((block) => block.type === "diff");
   const inputPath = field(input, "filePath", "file_path", "path", "file");
-  const filePath = field(diff, "path") ?? inputPath ?? locations[0]?.path ?? "";
+  const filePath = [field(diff, "path"), inputPath, ...locations.map(({ path }) => path)]
+    .find((path) => path?.trim() && !HTTP_URL.test(path)) ?? "";
   if (locations.length === 0 && filePath) locations.push({ path: filePath });
-  const kind = toolKind(field(call, "kind"), name, input);
+  const unifiedDiff = field(diff, "diff") ?? field(input, "unifiedDiff", "diff")
+    ?? field(rawOutput, "unifiedDiff", "diff") ?? (contentText.includes("@@") ? contentText : undefined);
+  const url = field(input, "url")?.match(HTTP_URL)?.[0] ?? inputPath?.match(HTTP_URL)?.[0]
+    ?? name.match(HTTP_URL)?.[0]?.replace(/[),.;。]+$/, "");
+  const kind = toolKind(field(call, "kind"), name, input, url, filePath, Boolean(diff || unifiedDiff));
   const readPath = kind === "read" && !filePath ? field(call, "title") ?? "" : filePath;
   const shellCommand = field(input, "command", "cmd") || name;
   const shellArgs = Array.isArray(input?.args)
@@ -579,7 +585,11 @@ export function buildAcpToolItem(call: RpcObject, id: string): ToolItem {
       };
       break;
     case "write":
-      detail = { type: kind, filePath, content: capToolText(field(input, "content", "file_text", "text") ?? field(diff, "newText")) };
+      detail = {
+        type: kind, filePath,
+        content: capToolText(field(input, "content", "file_text", "text")
+          ?? field(diff, "newText") ?? unifiedDiff ?? output),
+      };
       break;
     case "edit":
       detail = {
@@ -587,15 +597,17 @@ export function buildAcpToolItem(call: RpcObject, id: string): ToolItem {
         oldString: capToolText(field(diff, "oldText") ?? field(input, "oldString", "old_string", "old_str")),
         newString: capToolText(field(diff, "newText") ?? field(input, "newString", "new_string", "new_str")
           ?? (call.kind === "delete" ? "" : undefined)),
-        unifiedDiff: capToolText(field(diff, "diff") ?? field(input, "unifiedDiff", "diff")
-          ?? field(rawOutput, "unifiedDiff", "diff") ?? (output?.includes("@@") ? output : undefined)),
+        unifiedDiff: capToolText(unifiedDiff ?? (output?.includes("@@") ? output : undefined)),
       };
       break;
     case "search":
-      detail = { type: kind, query: field(input, "query", "pattern", "glob") || name, content: output, filePaths: locations.map(({ path }) => path) };
+      detail = {
+        type: kind, query: field(input, "query", "pattern", "glob") || name, content: output,
+        filePaths: locations.map(({ path }) => path).filter((path) => path.trim() && !HTTP_URL.test(path)),
+      };
       break;
     case "fetch":
-      detail = { type: kind, url: field(input, "url") || name, prompt: field(input, "prompt"), result: output, code: numeric(rawOutput, "status", "code") };
+      detail = { type: kind, url: url ?? (field(input, "url") || name), prompt: field(input, "prompt"), result: output, code: numeric(rawOutput, "status", "code") };
       break;
     case "think":
       detail = { type: "plain_text", label: name, icon: "brain", text: output };
@@ -604,7 +616,11 @@ export function buildAcpToolItem(call: RpcObject, id: string): ToolItem {
       detail = { type: "plain_text", label: name, icon: "sparkles", text: output };
       break;
     default:
-      detail = { type: "unknown", input: boundedJson(call.rawInput), output: contentText ? output ?? null : boundedJson(call.rawOutput) };
+      detail = {
+        type: "unknown", input: boundedJson(call.rawInput),
+        output: capToolText(contentText || unifiedDiff || field(diff, "newText") || undefined)
+          ?? boundedJson(call.rawOutput),
+      };
   }
   const base = { type: "tool_call" as const, id, callId, name, detail, metadata: { locations } };
   if (call.status === "failed") return { ...base, status: "failed", error: { message: output || "Tool failed" } };
@@ -613,17 +629,33 @@ export function buildAcpToolItem(call: RpcObject, id: string): ToolItem {
   return { ...base, status, error: null };
 }
 
-function toolKind(kind: string | undefined, name: string, input: RpcObject | undefined): string {
+const HTTP_URL = /https?:\/\/[^\s<>"'`]+/i;
+
+function toolKind(
+  kind: string | undefined,
+  name: string,
+  input: RpcObject | undefined,
+  url: string | undefined,
+  filePath: string,
+  hasDiff: boolean,
+): string {
   if (kind === "execute" || field(input, "command", "cmd")) return "shell";
-  if (kind === "delete") return "edit";
-  if (kind === "edit" && /^(write|create)/i.test(name)) return "write";
+  const title = name.replace(/\S+/g, (word) => /[./\\]/.test(word) ? " " : word);
+  const inferredKind = !kind || kind === "other";
+  const write = /\b(?:write|create)(?:_?file)?\b/i.test(title);
+  const edit = /\b(?:edit|replace|patch)(?:_?file)?\b/i.test(title);
+  const mutation = kind === "write" || kind === "edit" || kind === "delete"
+    || (inferredKind && (write || edit));
+  if (url && !hasDiff && !(mutation && filePath) && !(kind === "search" && filePath)) return "fetch";
+  if (mutation) {
+    if (!filePath) return "unknown";
+    return kind === "write" || (kind !== "delete" && write) ? "write" : "edit";
+  }
   if (kind && kind !== "other") return kind;
-  if (/bash|shell|exec/i.test(name)) return "shell";
-  if (/edit|replace|patch/i.test(name)) return "edit";
-  if (/^read/i.test(name)) return "read";
-  if (/^(write|create)/i.test(name)) return "write";
-  if (/search|grep|glob/i.test(name)) return "search";
-  if (/fetch/i.test(name)) return "fetch";
+  if (/\b(?:bash|shell|exec)\b/i.test(title)) return "shell";
+  if (/^read(?:_?file)?\b/i.test(title)) return "read";
+  if (/\b(?:search|grep|glob)\b|搜索|搜图|^找到\s*\d+\s*张(?:图片|图像)/i.test(title)) return "search";
+  if (/\bfetch\b/i.test(title)) return "fetch";
   return "unknown";
 }
 

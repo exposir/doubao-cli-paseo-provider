@@ -143,6 +143,11 @@ const tool = {
   rawInput: { file_path: "/work/a.ts", old_str: "foo", new_str: "bar" },
   locations: [{ path: "/work/a.ts", line: 7 }],
 };
+const shellApproval = {
+  toolCallId: "shell-1", kind: "execute", title: "Bash",
+  rawInput: { command: "echo approved", cwd: process.cwd() },
+  locations: [{ path: join(dir, "approved.txt") }],
+};
 
 const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
 rl.on("close", () => process.exit(0));
@@ -183,6 +188,14 @@ rl.on("line", (line) => {
       return;
     }
     const allowed = msg.result?.outcome.optionId === "allow_once";
+    if (pending.scenario === "permission-shell") {
+      update(pending.sessionId, "tool_call_update", {
+        toolCallId: shellApproval.toolCallId, kind: "read", title: "继续处理任务",
+        status: "completed", locations: [], rawOutput: { output: "approved", exit_code: 0 },
+      });
+      finish(pending.id, pending.sessionId);
+      return;
+    }
     update(pending.sessionId, "tool_call_update", {
       toolCallId: tool.toolCallId, status: allowed ? "completed" : "failed", rawOutput: allowed ? "saved" : "denied",
     });
@@ -323,10 +336,12 @@ rl.on("line", (line) => {
       if (scenario.startsWith("permission")) {
         chunk(sessionId, "agent_thought_chunk", "planning edit");
         update(sessionId, "plan", { entries: [{ content: "Update a.ts", status: "in_progress" }] });
-        update(sessionId, "tool_call", { ...tool,
-          content: [{ type: "diff", path: "/work/a.ts", oldText: "foo", newText: "bar" }] });
+        if (scenario !== "permission-shell") {
+          update(sessionId, "tool_call", { ...tool,
+            content: [{ type: "diff", path: "/work/a.ts", oldText: "foo", newText: "bar" }] });
+        }
         send({ id: "permission-1", method: "session/request_permission", params: {
-          sessionId, toolCall: tool, options: [
+          sessionId, toolCall: scenario === "permission-shell" ? shellApproval : tool, options: [
             ...(scenario === "permission-always-first" || scenario === "permission-always-only" ? [
               { optionId: "allow_always", name: "Always allow", kind: "allow_always" },
               { optionId: "reject_always", name: "Always reject", kind: "reject_always" },
@@ -723,6 +738,94 @@ test("ACP tool cards normalize snake_case input, retain diffs and locations, and
   }
 });
 
+test("ACP classifies URL reads as fetch while retaining real file mutations", () => {
+  const url = "https://www.rfc-editor.org/rfc/rfc2616.txt";
+  const fetched = buildAcpToolItem({
+    kind: "other", title: `已阅读内容: ${url}`, status: "completed",
+    content: [{ type: "content", content: { type: "text", text: "RFC 2616" } }],
+  }, "rfc");
+  assert.deepEqual(fetched.detail, {
+    type: "fetch", url, prompt: undefined, result: "RFC 2616", code: undefined,
+  });
+  assert.equal(buildAcpToolItem({ kind: "read", rawInput: { url } }, "url").detail.type, "fetch");
+
+  const filePath = "/work/patch/exec.ts";
+  for (const title of [filePath, "rfc-editor.org", "repository shellfish"]) {
+    assert.equal(buildAcpToolItem({ title, locations: [{ path: filePath }] }, "path").detail.type, "unknown");
+  }
+  for (const title of ["Edit", "Write"]) {
+    const card = buildAcpToolItem({ title, rawOutput: { output: "missing target" } }, "missing");
+    assert.deepEqual(card.detail, { type: "unknown", input: null, output: { output: "missing target" } });
+  }
+  const edit = buildAcpToolItem({ title: `Edit ${filePath} with ${url}`, rawInput: { file_path: filePath } }, "edit");
+  assert.equal(edit.detail.type, "edit");
+  assert.equal(edit.detail.filePath, filePath);
+});
+
+test("ACP search cards retain image and local search results in their rendered fields", () => {
+  const items: ProviderTimelineItem[] = [];
+  const timeline = new AcpTimeline("search", 1024, 1024, (item) => items.push(item));
+  const links = "[Image](https://aka.doubaocdn.com/l/Pev1sj23bU)\n[Source](https://example.test/images)";
+  timeline.update({
+    sessionUpdate: "tool_call", toolCallId: "images", kind: "search", title: "搜索图片",
+    rawInput: { query: "orange cat" },
+  });
+  timeline.update({
+    sessionUpdate: "tool_call_update", toolCallId: "images", kind: "other", title: "找到 6 张图片",
+    content: [{ type: "content", content: { type: "text", text: links } }],
+  });
+  timeline.update({
+    sessionUpdate: "tool_call_update", toolCallId: "images", status: "completed",
+    content: [], rawInput: {},
+  });
+  const card = items.at(-1);
+  assert.ok(card?.type === "tool_call");
+  assert.equal(card.status, "completed");
+  const parsed = ProviderEventSchema.parse({ type: "timeline.item", sessionId: "s", item: card });
+  assert.ok(parsed.type === "timeline.item" && parsed.item.type === "tool_call");
+  assert.deepEqual(parsed.item.detail, { type: "search", query: "orange cat", content: links, filePaths: [] });
+
+  const local = buildAcpToolItem({
+    kind: "search", rawInput: { pattern: "needle" }, locations: [{ path: "/work/a.ts", line: 1 }],
+    content: [{ type: "text", text: "a.ts:1: needle" }],
+  }, "local");
+  assert.deepEqual(local.detail, {
+    type: "search", query: "needle", content: "a.ts:1: needle", filePaths: ["/work/a.ts"],
+  });
+});
+
+test("ACP write cards show creation text or diff within the UTF-8 output ceiling", () => {
+  const filePath = "/work/report.html";
+  const html = "<table><tr><td>PASS</td></tr></table>";
+  const created = buildAcpToolItem({
+    kind: "write", content: [{ type: "diff", path: filePath, newText: html }],
+    rawOutput: "file created",
+  }, "html");
+  assert.deepEqual(created.detail, { type: "write", filePath, content: html });
+
+  const csvPath = "/work/summary.csv";
+  const patch = "--- /dev/null\n+++ b/summary.csv\n@@ -0,0 +1 @@\n+test,result";
+  const diff = buildAcpToolItem({
+    kind: "edit", title: "Create file", locations: [{ path: csvPath }],
+    content: [{ type: "content", content: { type: "text", text: patch } }],
+  }, "csv");
+  assert.deepEqual(diff.detail, { type: "write", filePath: csvPath, content: patch });
+
+  const typedDiff = buildAcpToolItem({
+    kind: "write", content: [{ type: "diff", path: csvPath, diff: patch }],
+  }, "typed-diff");
+  assert.deepEqual(typedDiff.detail, diff.detail);
+
+  const text = buildAcpToolItem({
+    kind: "write", rawInput: { path: filePath },
+    content: [{ type: "content", content: { type: "text", text: "🙂".repeat(20_000) } }],
+  }, "large").detail;
+  assert.equal(text.type, "write");
+  assert.ok(Buffer.byteLength(text.content ?? "") <= 64 * 1024);
+  assert.match(text.content ?? "", /\[truncated\]$/);
+  assert.ok(!text.content?.includes("�"));
+});
+
 test("ACP timeline closes running tools correctly and preserves an earlier diff during content updates", () => {
   type TimelineItem = Extract<ProviderEvent, { type: "timeline.item" }>["item"];
   const events: TimelineItem[] = [];
@@ -754,6 +857,38 @@ test("ACP timeline closes running tools correctly and preserves an earlier diff 
   assert.ok(item?.type === "tool_call");
   assert.equal(item.status, "canceled");
   assert.equal(item.error, null);
+});
+
+test("ACP approval metadata enriches an existing tool without publishing another timeline item", () => {
+  const items: ProviderTimelineItem[] = [];
+  const timeline = new AcpTimeline("approval", 1024, 1024, (item) => items.push(item));
+  const location = { path: "/work/a.ts", line: 7 };
+  const output = { type: "content", content: { type: "text", text: "partial output" } };
+  timeline.update({
+    sessionUpdate: "tool_call", toolCallId: "shell", kind: "read", title: "Running",
+    locations: [location], content: [output], rawInput: { cwd: "/work" },
+  });
+  timeline.rememberTool({
+    toolCallId: "shell", kind: "execute", title: "Bash",
+    rawInput: { command: "echo ready" }, locations: [location, { path: "/work/b.ts" }],
+  });
+  assert.equal(items.length, 1);
+  timeline.update({
+    sessionUpdate: "tool_call_update", toolCallId: "shell", kind: "read",
+    content: null, rawInput: null, status: "completed",
+    locations: [{ path: "/work/c.ts" }],
+  });
+  const completed = items.at(-1);
+  assert.ok(completed?.type === "tool_call");
+  assert.equal(completed.id, items[0].id);
+  assert.deepEqual(completed.detail, {
+    type: "shell", command: "echo ready", cwd: "/work", output: "partial output", exitCode: undefined,
+  });
+  assert.deepEqual(completed.metadata?.locations, [location, { path: "/work/b.ts" }, { path: "/work/c.ts" }]);
+
+  timeline.rememberTool({ toolCallId: "approval-only", title: "Pending", rawInput: { command: "pwd" } });
+  timeline.finish("canceled");
+  assert.equal(items.length, 2);
 });
 
 test("ACP permission builder maps known allow and deny actions using tool details", () => {
@@ -1690,6 +1825,30 @@ test("ACP close succeeds and warns if the image directory cannot be removed", as
     syncBuiltinESMExports();
     rmSync(imageDir, { recursive: true, force: true });
   }
+});
+
+test("ACP permission command keeps a sparse execution update classified as shell", async (t) => {
+  const a = await attach(fixture(t));
+  await a.open();
+  await a.connection.send(prompt("permission-shell"));
+  const { request } = await a.event("session.permission");
+  assert.equal(request.detail?.type, "shell");
+  assert.ok(!a.events.some((event) => event.type === "timeline.item" && event.item.type === "tool_call"));
+
+  await a.connection.send({
+    type: "session.permission", sessionId: "s", permissionId: request.id,
+    response: { behavior: "allow", selectedActionId: "allow_once" },
+  });
+  await a.event("session.turn", ({ state }) => state === "completed");
+  const cards = a.events.flatMap((event) =>
+    event.type === "timeline.item" && event.item.type === "tool_call" ? [event.item] : []);
+  assert.equal(cards.length, 1);
+  assert.equal(cards[0].callId, "shell-1");
+  assert.equal(cards[0].status, "completed");
+  assert.deepEqual(cards[0].detail, {
+    type: "shell", command: "echo approved", cwd: realpathSync(a.dir), output: "approved", exitCode: 0,
+  });
+  assert.deepEqual(cards[0].metadata?.locations, [{ path: join(realpathSync(a.dir), "approved.txt") }]);
 });
 
 for (const behavior of ["allow", "deny"] as const) {
