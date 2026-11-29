@@ -365,12 +365,25 @@ export function formatAcpPromptBlocks(
   return formatAcpPrompt(prompt, options).blocks;
 }
 
-export function toAcpMcpServers(servers: ProviderSessionConfig["mcpServers"]): RpcObject[] {
+export interface AcpMcpCapabilities {
+  http?: boolean;
+  sse?: boolean;
+}
+
+export function toAcpMcpServers(
+  servers: ProviderSessionConfig["mcpServers"],
+  capabilities: AcpMcpCapabilities = {},
+): RpcObject[] {
   const pairs = (values?: Record<string, string>) =>
     Object.entries(values ?? {}).map(([name, value]) => ({ name, value }));
-  return Object.entries(servers).map(([name, server]) => server.type === "stdio"
-    ? { name, command: server.command, args: server.args ?? [], env: pairs(server.env) }
-    : { type: server.type, name, url: server.url, headers: pairs(server.headers) });
+  return Object.entries(servers).flatMap(([name, server]): RpcObject[] => {
+    if (server.type === "stdio") {
+      return [{ name, command: server.command, args: server.args ?? [], env: pairs(server.env) }];
+    }
+    if (server.type === "http" && capabilities.http !== true) return [];
+    if (server.type === "sse" && capabilities.sse !== true) return [];
+    return [{ type: server.type, name, url: server.url, headers: pairs(server.headers) }];
+  });
 }
 
 export function mapAcpConfig(

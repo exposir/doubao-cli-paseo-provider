@@ -182,19 +182,29 @@ rl.on("line", (line) => {
       if (process.env.FAKE_INITIALIZE_HANG) {
         console.error("connection to Doubao timed out");
       } else if (params.protocolVersion === 1 && params.clientInfo.name === "paseo" && params.clientInfo.version === "1") {
+        const mcpCapabilities = process.env.FAKE_MCP_CAPABILITIES ? JSON.parse(process.env.FAKE_MCP_CAPABILITIES) : {};
         response(id, {
           protocolVersion: Number(process.env.FAKE_PROTOCOL_VERSION ?? 1),
           agentInfo: { name: "doubao", version: "2.38.4" },
+          agentCapabilities: { mcpCapabilities },
         });
       } else reject(id, -32602, "initialize params invalid");
       break;
     case "session/new": {
+      const mcpCapabilities = process.env.FAKE_MCP_CAPABILITIES ? JSON.parse(process.env.FAKE_MCP_CAPABILITIES) : {};
+      if ((params.mcpServers ?? []).some((s) => (s.type === "http" && !mcpCapabilities.http) || (s.type === "sse" && !mcpCapabilities.sse))) {
+        return reject(id, -32602, "Invalid params: Only stdio MCP servers are supported.");
+      }
       const sessionId = newId();
       commands(sessionId);
       response(id, { sessionId, modes: modes(), configOptions: options() });
       break;
     }
     case "session/load": {
+      const mcpCapabilities = process.env.FAKE_MCP_CAPABILITIES ? JSON.parse(process.env.FAKE_MCP_CAPABILITIES) : {};
+      if ((params.mcpServers ?? []).some((s) => (s.type === "http" && !mcpCapabilities.http) || (s.type === "sse" && !mcpCapabilities.sse))) {
+        return reject(id, -32602, "Invalid params: Only stdio MCP servers are supported.");
+      }
       const { sessionId } = params;
       if (sessionId === "needs-login") return reject(id, -32000, "login_required");
       if (sessionId !== "old" && !existsSync(join(dir, "bound-" + sessionId))) {
@@ -884,6 +894,13 @@ test("ACP prompt and MCP conversion use wire-compatible data", () => {
   }), [{ type: "text", text: "/compact note" }]);
   assert.deepEqual(toAcpMcpServers(MCP), [
     { name: "local", command: "node", args: ["server.js"], env: [{ name: "KEY", value: "test" }] },
+  ]);
+  assert.deepEqual(toAcpMcpServers(MCP, { http: true }), [
+    { name: "local", command: "node", args: ["server.js"], env: [{ name: "KEY", value: "test" }] },
+    { name: "remote", type: "http", url: "https://example.test/mcp", headers: [{ name: "Accept", value: "application/json" }] },
+  ]);
+  assert.deepEqual(toAcpMcpServers(MCP, { http: true, sse: true }), [
+    { name: "local", command: "node", args: ["server.js"], env: [{ name: "KEY", value: "test" }] },
     { name: "remote", type: "http", url: "https://example.test/mcp", headers: [{ name: "Accept", value: "application/json" }] },
     { name: "events", type: "sse", url: "https://example.test/events", headers: [] },
   ]);
@@ -1160,6 +1177,16 @@ test("ACP launches with config.wrap, child environment and MCP servers on new an
     assert.equal(start?.sessionEnv, "set");
     assert.equal(start?.noUpdate, "1");
     assert.match(start?.childMarker ?? "", /^paseo-/);
+  }
+});
+
+test("ACP forwards http and sse MCP servers when initialize advertises mcpCapabilities", async (t) => {
+  const a = await attach(fixture(t, { FAKE_MCP_CAPABILITIES: JSON.stringify({ http: true, sse: true }) }));
+  await a.open("new", { config: { mcpServers: MCP } });
+  await a.open("load", { config: { mcpServers: MCP }, persistence: saved("old") });
+  const expected = toAcpMcpServers(MCP, { http: true, sse: true });
+  for (const rpc of a.wire().filter((entry) => entry.method === "session/new" || entry.method === "session/load")) {
+    assert.deepEqual(rpc.params?.mcpServers, expected);
   }
 });
 

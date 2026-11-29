@@ -619,7 +619,10 @@ export class AcpSession {
       });
       this.runtime = runtime;
       await runtime.initialize(this.options.startupTimeoutMs, signal);
-      const params = { cwd: this.config.cwd, mcpServers: toAcpMcpServers(this.config.mcpServers) };
+      const params = {
+        cwd: this.config.cwd,
+        mcpServers: toAcpMcpServers(this.config.mcpServers, runtime.mcpCapabilities),
+      };
       const options = { signal, timeoutMs: this.options.startupTimeoutMs };
       if (this.bound && this.sessionId) {
         try {

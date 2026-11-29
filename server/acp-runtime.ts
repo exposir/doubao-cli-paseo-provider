@@ -1,6 +1,6 @@
 import type { ChildProcess } from "node:child_process";
 import type { ProviderLaunch } from "@getpaseo/plugin/server/provider";
-import { AcpJsonRpcClient } from "./acp-protocol.js";
+import { AcpJsonRpcClient, asRecord, type AcpMcpCapabilities } from "./acp-protocol.js";
 import { killChildTree, signalProcessGroup, spawnAcpProcess } from "./cli.js";
 import { DoubaoError } from "./errors.js";
 import { BoundedText } from "./limits.js";
@@ -37,6 +37,11 @@ export class AcpRuntime {
   private readonly exited: Promise<void>;
   private closing?: Promise<void>;
   private didExit = false;
+  private capabilities: AcpMcpCapabilities = {};
+
+  get mcpCapabilities(): Readonly<AcpMcpCapabilities> {
+    return this.capabilities;
+  }
 
   constructor(options: RuntimeOptions) {
     const child = spawnAcpProcess(options.launch, options.cwd, options.wrap);
@@ -90,6 +95,11 @@ export class AcpRuntime {
         "ACP_PROTOCOL_ERROR",
       );
     }
+    const mcp = asRecord(asRecord(info.agentCapabilities)?.mcpCapabilities);
+    this.capabilities = {
+      http: mcp?.http === true,
+      sse: mcp?.sse === true,
+    };
   }
 
   withDiagnostic(error: unknown): DoubaoError {
