@@ -6,14 +6,15 @@ Operational checklist for running the Doubao provider on a shared host.
 
 | Component | Verified |
 | --- | --- |
-| Paseo plugin SDK | 0.15.0 and 0.17.6 for both transports |
+| Paseo plugin SDK | 0.15.0, 0.17.6, and 0.18.1 for both transports |
 | Paseo daemon | 0.17.6 for the published `stream-json` E2E and soak results |
 | Doubao CLI | 2.38.4; `stream-json` or ACP v1 over stdio |
 
 The daemon defaults to `stream-json`. Set `DOUBAO_PASEO_TRANSPORT=acp` to enable the native
 driver, which uses the provider interfaces available in Paseo 0.15.0. Paseo hosts that offer
-`session.launch_wrap` can wrap the ACP subprocess. Both transports check login with a
-five-second `doubao auth status` probe.
+`session.launch_wrap` can wrap the ACP subprocess. Both transports allow 15 seconds for
+`doubao auth status` and 10 seconds for version detection. An auth timeout reports that
+the CLI service may still be starting.
 
 ## Capacity
 
@@ -54,13 +55,19 @@ still applies, and tool output is capped at 64 KiB per card.
 
 ## ACP lifecycle
 
-- Catalogue discovery shares the five-minute `doubao model list` cache. `session/list`
+- Catalogue discovery shares a five-minute `doubao model list` cache per launch and working directory. `session/list`
   uses a separate, time-bounded subprocess and returns IDs accepted by `session/load`.
 - Commands that arrive during `session/new` are delivered before the session is ready.
   Initial history replay is opt-in via Paseo's `history: "replay"`.
 - A pending approval pauses the stall watchdog. The hard turn deadline continues to run.
   Interrupt, timeout, stall and close cancel pending approval requests and send `session/cancel`.
-  After a 2.5-second grace period, an unresponsive turn is stopped with a process-group kill.
+  After a five-second grace period, an unresponsive turn is stopped with a process-group kill.
+  A bound session keeps its native ID for the next load. An unconfirmed remote stop surfaces
+  as `DOUBAO_STOP_UNCONFIRMED`.
+- ACP startup requests default to 35 seconds. During `session/load`, progress for the
+  matching session refreshes the idle deadline. The hard load deadline defaults to 105 seconds.
+- Relative stdio MCP commands are resolved against the session PATH or cwd. Invalid entries
+  are skipped with a warning. Generic approvals select only a one-shot action.
 - The negotiated `prompt.image` capability decodes and stores image inputs one file at a time
   under a session-private `0700` directory with `0600` files. The prompt references absolute
   paths for Doubao's native Read tool and removes the directory when the session closes.
@@ -79,9 +86,11 @@ still applies, and tool output is capped at 64 KiB per card.
   level, and mode. The next prompt or config change reloads a bound session without replay.
   Doubao only persists a new session after its first completed turn, so a zero-turn session
   is recreated on reconnect.
-- `login_required` and `busy` preserve the saved session ID. `not_found` clears it and
-  falls back to a new session with a warning when loading. A forced stop of an active turn
-  clears the saved ID because a cloud turn may still hold the old session lock.
+- `login_required`, `busy`, and local process failures preserve an ACP session ID. A
+  `not_found` response to `session/load` clears the stale ID and falls back with a warning.
+  In `stream-json`, an explicit session-not-found result from a resumed turn clears the ID.
+  After the stream-json launcher exits, its pipes have 500 ms to drain before the
+  provider forces cleanup and releases the turn slot.
 
 ## Security
 
@@ -129,6 +138,7 @@ Failure codes surfaced to Paseo:
 | `DOUBAO_SESSION_NOT_FOUND` | the cloud session no longer exists |
 | `DOUBAO_INVALID_ARGUMENTS` | Doubao rejected the ACP request parameters |
 | `DOUBAO_INTERNAL_ERROR` | Doubao reported an internal ACP error |
+| `DOUBAO_STOP_UNCONFIRMED` | Doubao could not confirm that the remote turn stopped |
 | `ACP_REQUEST_TIMEOUT` | startup, configuration, or listing exceeded the RPC deadline |
 | `ACP_RUNTIME_EXIT` | the CLI exited unexpectedly |
 | `UNKNOWN_SESSION` | request for a session that is not open |
@@ -138,7 +148,7 @@ Failure codes surfaced to Paseo:
 
 ```bash
 npm run typecheck       # default SDK 0.17.6
-npm test                # 252 unit tests, including 70 ACP tests
+npm test                # 272 unit tests, including 82 ACP tests
 npm run test:live       # + 5 live tests
 npm run e2e             # throwaway daemon, 2 turns
 npm run e2e:draw        # 3-turn drawing flow

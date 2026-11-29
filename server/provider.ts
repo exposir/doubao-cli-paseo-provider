@@ -69,8 +69,8 @@ export function createDoubaoProvider(options: DoubaoProviderOptions = {}): Douba
       return checkDoubaoAuth(launch);
     },
 
-    getCatalogCacheKey({ launch }) {
-      return Promise.resolve(launch ? catalogCacheKey(launch) : undefined);
+    getCatalogCacheKey({ launch, cwd }: { launch?: ProviderLaunch; cwd?: string }) {
+      return Promise.resolve(launch ? catalogCacheKey(launch, cwd) : undefined);
     },
 
     async connect(request) {

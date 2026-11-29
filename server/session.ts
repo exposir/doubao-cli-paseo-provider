@@ -10,7 +10,7 @@ import type {
   ProviderSessionConfig,
 } from "@getpaseo/plugin/server/provider";
 import { buildTurnArgs } from "./args.js";
-import { spawnTurn, stopProcess } from "./cli.js";
+import { signalProcessGroup, spawnTurn, stopProcess } from "./cli.js";
 import { DoubaoError, summarizeStderr } from "./errors.js";
 import { BoundedText, requireFreeDisk, resolveLimits, type Limits } from "./limits.js";
 import { extractPromptText, validatePromptText } from "./prompt.js";
@@ -38,9 +38,8 @@ const TEXT_FLUSH_MIN_BYTES = 256;
 /** But never let a slow trickle wait longer than this. */
 const TEXT_FLUSH_MAX_IDLE_MS = 500;
 
-/** Exit code `doubao` CLI returns when login is required or expired. */
-const CLI_EXIT_LOGIN_REQUIRED = 4;
 const MAX_STREAM_LINE_BYTES = 16 * 1024 * 1024;
+const PIPE_DRAIN_MS = 500;
 
 function warn(message: string): void {
   console.warn(`[doubao-provider] ${message}`);
@@ -84,6 +83,7 @@ export class Session {
   private doubaoSessionId: string | null;
   private turnInFlight = false;
   private activeProcess: ChildProcess | null = null;
+  private stopActiveProcess?: () => Promise<ExitResult>;
   private interrupted = false;
   private closed = false;
 
@@ -109,7 +109,7 @@ export class Session {
   }
 
   public getPersistence(): ProviderPersistence | undefined {
-    if (!this.doubaoSessionId) return undefined;
+    if (!this.config.persist || !this.doubaoSessionId) return undefined;
     return { version: 1, data: { doubaoSessionId: this.doubaoSessionId } };
   }
 
@@ -250,8 +250,10 @@ export class Session {
       }
 
       let child: ChildProcess;
+      const resumedId = this.doubaoSessionId;
       try {
-        child = spawnTurn(this.launch, this.buildArgs(), this.config.cwd, text);
+        const launch = { ...this.launch, env: { ...this.launch.env, ...this.config.env } };
+        child = spawnTurn(launch, this.buildArgs(), this.config.cwd, text);
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         this.emit({
@@ -264,6 +266,8 @@ export class Session {
         return;
       }
       this.activeProcess = child;
+      const processExit = watchTurnProcess(child);
+      this.stopActiveProcess = processExit.stop;
 
       const parser = new NdjsonParser(MAX_STREAM_LINE_BYTES);
       const stderr = new BoundedText(this.limits.maxStderrBytes);
@@ -273,14 +277,18 @@ export class Session {
       } = { reason: null };
       let turnTimer: NodeJS.Timeout | null = null;
       let stallTimer: NodeJS.Timeout | null = null;
+      const stopTurn = (reason: NonNullable<typeof stopSignal.reason>) => {
+        if (stopSignal.reason) return;
+        stopSignal.reason = reason;
+        void processExit.stop();
+      };
 
       const armStallTimer = () => {
-        if (this.limits.stallTimeoutMs <= 0) return;
+        if (this.limits.stallTimeoutMs <= 0 || stopSignal.reason) return;
         if (!stallTimer) {
           stallTimer = setTimeout(() => {
             stallTimer = null;
-            stopSignal.reason = "stall";
-            void stopProcess(child);
+            stopTurn("stall");
           }, this.limits.stallTimeoutMs);
         } else {
           // refresh() resets the deadline without allocating a new timer on every chunk.
@@ -290,8 +298,7 @@ export class Session {
 
       if (this.limits.maxTurnMs > 0) {
         turnTimer = setTimeout(() => {
-          stopSignal.reason = "timeout";
-          void stopProcess(child);
+          stopTurn("timeout");
         }, this.limits.maxTurnMs);
       }
       armStallTimer();
@@ -304,13 +311,12 @@ export class Session {
             this.handleProtocolEvent(event, state, turnId);
           }
         } catch (error) {
-          stopSignal.reason = "line_too_large";
+          stopTurn("line_too_large");
           warn(
             `turn ${turnId} received a stream-json line above ${MAX_STREAM_LINE_BYTES} bytes: ${
               error instanceof Error ? error.message : String(error)
             }`,
           );
-          void stopProcess(child);
         }
       };
       child.stdout?.on("data", parseChunk);
@@ -320,7 +326,7 @@ export class Session {
         stderr.append(chunk);
       });
 
-      const exit = await waitForExit(child);
+      const exit = await processExit.result;
 
       if (turnTimer) clearTimeout(turnTimer);
       if (stallTimer) clearTimeout(stallTimer);
@@ -332,13 +338,12 @@ export class Session {
             this.handleProtocolEvent(event, state, turnId);
           }
         } catch (error) {
-          stopSignal.reason = "line_too_large";
+          stopSignal.reason ??= "line_too_large";
           warn(
             `turn ${turnId} received a stream-json line above ${MAX_STREAM_LINE_BYTES} bytes: ${
               error instanceof Error ? error.message : String(error)
             }`,
           );
-          await stopProcess(child);
         }
       }
 
@@ -385,20 +390,17 @@ export class Session {
 
       if (stopSignal.reason === "timeout") {
         warn(`turn ${turnId} exceeded ${this.limits.maxTurnMs} ms and was stopped (session ${this.id})`);
-        this.forgetSessionId();
         failTurn(`Turn exceeded the ${this.limits.maxTurnMs} ms limit and was stopped`, "TURN_TIMEOUT");
         return;
       }
 
       if (stopSignal.reason === "stall") {
         warn(`turn ${turnId} produced no output for ${this.limits.stallTimeoutMs} ms (session ${this.id})`);
-        this.forgetSessionId();
         failTurn(`No output for ${this.limits.stallTimeoutMs} ms; the turn was stopped`, "TURN_STALLED");
         return;
       }
 
       if (stopSignal.reason === "line_too_large") {
-        this.forgetSessionId();
         failTurn(
           `Doubao stream-json emitted a line above ${MAX_STREAM_LINE_BYTES} bytes; the turn was stopped`,
           "STREAM_LINE_TOO_LARGE",
@@ -407,6 +409,9 @@ export class Session {
       }
 
       if (state.error) {
+        if (resumedId && /^(?:session_)?not_found$/i.test(state.errorCode ?? "")) {
+          this.forgetSessionId();
+        }
         const code = state.errorCode
           ? `DOUBAO_${state.errorCode.toUpperCase()}`
           : "DOUBAO_RESULT_ERROR";
@@ -427,17 +432,12 @@ export class Session {
             ? " (possibly OOM, an external kill, or a request past the CLI service limit; split long analysis prompts)"
             : "";
         warn(`turn ${turnId} was killed by ${signal} (session ${this.id})`);
-        this.forgetSessionId();
         failTurn(`Doubao CLI was killed by ${signal}${hint}${detail ? `: ${detail}` : ""}`, `SIGNAL_${signal}`);
         return;
       }
 
       if (exit.code !== 0) {
         const detail = summarizeStderr(stderr.toString()) || `Doubao CLI exited with code ${exit.code}`;
-        // Preserve the persisted session id when auth merely needs a re-login.
-        if (exit.code !== CLI_EXIT_LOGIN_REQUIRED && !/login_required/i.test(detail)) {
-          this.forgetSessionId();
-        }
         failTurn(detail, `EXIT_${exit.code}`);
         return;
       }
@@ -458,6 +458,7 @@ export class Session {
     } finally {
       this.clearFlushTimer();
       this.activeProcess = null;
+      this.stopActiveProcess = undefined;
       this.turn = null;
       this.turnInFlight = false;
     }
@@ -466,7 +467,7 @@ export class Session {
   public async interrupt(): Promise<void> {
     if (!this.turnInFlight && !this.activeProcess) return;
     this.interrupted = true;
-    if (this.activeProcess) await stopProcess(this.activeProcess);
+    await this.stopActiveProcess?.();
   }
 
   public async close(): Promise<void> {
@@ -569,14 +570,10 @@ export class Session {
     }
   }
 
-  /**
-   * A turn killed mid-flight can leave the native session locked, and every
-   * later --resume on it fails the same way. Drop the id so the next turn
-   * starts a clean Doubao session instead of inheriting the dead one.
-   */
   private forgetSessionId(): void {
     if (!this.doubaoSessionId) return;
     this.doubaoSessionId = null;
+    if (!this.config.persist) return;
     this.emit({
       type: "session.persistence",
       sessionId: this.id,
@@ -644,16 +641,34 @@ interface ExitResult {
   error?: string;
 }
 
-function waitForExit(child: ChildProcess): Promise<ExitResult> {
-  return new Promise((resolve) => {
-    let settled = false;
-    const done = (result: ExitResult) => {
-      if (settled) return;
-      settled = true;
-      resolve(result);
-    };
-
-    child.once("close", (code, signal) => done({ code, signal }));
-    child.once("error", (error) => done({ code: null, signal: null, error: error.message }));
-  });
+function watchTurnProcess(child: ChildProcess) {
+  let settled = false;
+  let drain: NodeJS.Timeout | undefined;
+  let stopping: Promise<ExitResult> | undefined;
+  let resolveResult!: (exit: ExitResult) => void;
+  const result = new Promise<ExitResult>((resolve) => { resolveResult = resolve; });
+  const finish = (exit: ExitResult) => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(drain);
+    resolveResult(exit);
+  };
+  const armDrain = () => {
+    if (settled || drain) return;
+    drain = setTimeout(() => {
+      signalProcessGroup(child, "SIGKILL");
+      for (const pipe of child.stdio) pipe?.destroy();
+      finish({ code: child.exitCode, signal: child.signalCode });
+    }, PIPE_DRAIN_MS);
+  };
+  child.once("exit", armDrain);
+  child.once("close", (code, signal) => finish({ code, signal }));
+  child.once("error", (error) => finish({ code: null, signal: null, error: error.message }));
+  return {
+    result,
+    stop: () => stopping ??= stopProcess(child).then(() => {
+      armDrain();
+      return result;
+    }),
+  };
 }

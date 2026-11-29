@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, writeFileSync, chmodSync, existsSync } from "node:fs";
+import { setTimeout as delay } from "node:timers/promises";
+import { mkdtempSync, readFileSync, writeFileSync, chmodSync, existsSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type {
@@ -11,7 +12,7 @@ import type {
   ProviderSessionConfig,
 } from "@getpaseo/plugin/server/provider";
 import { fallbackCatalog, MODES } from "../server/catalog.js";
-import type { Limits } from "../server/limits.js";
+import { withTurnSlot, type Limits } from "../server/limits.js";
 import { Session } from "../server/session.js";
 
 interface FakeCli {
@@ -60,6 +61,7 @@ function createSession(
     config?: Partial<ProviderSessionConfig>;
     limits?: Partial<Limits>;
     persistence?: ProviderPersistence;
+    launchEnv?: Record<string, string>;
   } = {},
 ): Session {
   return new Session({
@@ -69,10 +71,10 @@ function createSession(
       env: {},
       mcpServers: {},
       settings: {},
-      persist: false,
+      persist: true,
       ...options.config,
     },
-    launch: { command: cli.command, args: [], env: {} },
+    launch: { command: cli.command, args: [], env: options.launchEnv ?? {} },
     catalog: () => options.catalog ?? fallbackCatalog(),
     limits: options.limits,
     persistence: options.persistence,
@@ -120,6 +122,28 @@ function assistantText(events: ProviderEvent[]): string {
     .join("");
 }
 
+test("launcher exit bounds pipe draining and releases the shared turn slot", {
+  skip: process.platform === "win32",
+}, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "doubao-held-pipe-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const command = join(dir, "doubao");
+  writeFileSync(command, `#!/bin/sh
+/bin/sleep 8 &
+printf '%s\\n' '{"type":"result","is_error":false,"result":"finished"}'
+exit 0
+`, { mode: 0o700 });
+  const events: ProviderEvent[] = [];
+  const session = createSession({ command, dir }, dir, events, {
+    limits: { maxTurnMs: 4000, stallTimeoutMs: 0, minFreeDiskBytes: 0 },
+  });
+  const turn = withTurnSlot(1, () => session.prompt(prompt()));
+  const settled = await Promise.race([turn.then(() => true), delay(5000, false, { ref: false })]);
+  assert.equal(settled, true, "a helper holding the pipes must not hold the slot");
+  assert.ok(events.some((event) => event.type === "session.turn" && event.state === "completed"));
+  await withTurnSlot(1, async () => {});
+});
+
 const HAPPY = [
   `printf '%s\\n' '{"type":"system","subtype":"init","session_id":"sess-1"}'`,
   `printf '%s\\n' '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"OK"}}}'`,
@@ -164,7 +188,7 @@ test("the second turn is spawned with --resume and the native session id", async
   assert.match(calls[1], /--resume sess-1/);
 });
 
-test("a non-zero exit becomes a failed turn with the stderr text", async () => {
+test("a non-zero exit reports stderr and preserves native persistence", async () => {
   const cli = fakeCli(
     [
       `printf '%s\\n' '{"type":"system","session_id":"sess-1"}'`,
@@ -173,7 +197,9 @@ test("a non-zero exit becomes a failed turn with the stderr text", async () => {
     ].join("\n"),
   );
   const events: ProviderEvent[] = [];
-  const session = createSession(cli, cli.dir, events);
+  const session = createSession(cli, cli.dir, events, {
+    persistence: { version: 1, data: { doubaoSessionId: "sess-1" } },
+  });
 
   await session.prompt(prompt());
 
@@ -182,11 +208,8 @@ test("a non-zero exit becomes a failed turn with the stderr text", async () => {
   assert.equal(failed.error?.code, "EXIT_3");
   assert.match(failed.error?.message ?? "", /boom: bad arguments/);
 
-  const cleared = events
-    .filter((event) => event.type === "session.persistence")
-    .at(-1);
-  assert.ok(cleared && cleared.type === "session.persistence");
-  assert.deepEqual(cleared.persistence.data, { doubaoSessionId: null });
+  assert.deepEqual(session.getPersistence()?.data, { doubaoSessionId: "sess-1" });
+  assert.equal(events.some(({ type }) => type === "session.persistence"), false);
 });
 
 test("exit code 4 (login_required) preserves the persisted native session id", async () => {
@@ -532,7 +555,7 @@ test("SIGKILL mentions the likely causes", async () => {
   assert.match(failed.error?.message ?? "", /OOM|external kill/);
 });
 
-test("a signal death drops the native session so the next turn starts clean", async () => {
+test("a signal death preserves the native ID for the next turn", async () => {
   const cli = fakeCli(
     [
       `first="$(dirname "$0")/first"`,
@@ -549,16 +572,12 @@ test("a signal death drops the native session so the next turn starts clean", as
 
   await session.prompt(prompt("one"));
 
-  const cleared = events
-    .filter((event) => event.type === "session.persistence")
-    .at(-1);
-  assert.ok(cleared && cleared.type === "session.persistence");
-  assert.deepEqual(cleared.persistence.data, { doubaoSessionId: null });
+  assert.deepEqual(session.getPersistence()?.data, { doubaoSessionId: "sess-1" });
 
   await session.prompt(prompt("two"));
 
   const calls = readFileSync(join(cli.dir, "args.log"), "utf8").trim().split("\n");
-  assert.doesNotMatch(calls[1], /--resume/);
+  assert.match(calls[1], /--resume sess-1/);
   assert.match(assistantText(events), /recovered/);
 });
 
@@ -618,8 +637,8 @@ test("an oversized stream-json line is stopped without throwing into the daemon"
   assert.match(failed.error?.message ?? "", /16777216 bytes/);
   assert.ok(warn.mock.calls.some(({ arguments: args }) =>
     String(args[0]).includes("stream-json line above")));
-  assert.ok(events.some((event) => event.type === "session.persistence" &&
-    (event.persistence.data as { doubaoSessionId?: unknown }).doubaoSessionId === null));
+  assert.deepEqual(session.getPersistence()?.data, { doubaoSessionId: "before-overflow" });
+  assert.equal(events.some(({ type }) => type === "session.persistence"), false);
 });
 
 test("a turn that exceeds the time limit is stopped", async () => {
@@ -629,6 +648,7 @@ test("a turn that exceeds the time limit is stopped", async () => {
   const events: ProviderEvent[] = [];
   const session = createSession(cli, cli.dir, events, {
     limits: { maxTurnMs: 300, stallTimeoutMs: 0 },
+    persistence: { version: 1, data: { doubaoSessionId: "sess-1" } },
   });
 
   const started = Date.now();
@@ -638,6 +658,7 @@ test("a turn that exceeds the time limit is stopped", async () => {
   const failed = events.find((event) => event.type === "session.turn" && event.state === "failed");
   assert.ok(failed && failed.type === "session.turn");
   assert.equal(failed.error?.code, "TURN_TIMEOUT");
+  assert.deepEqual(session.getPersistence()?.data, { doubaoSessionId: "sess-1" });
   // Well below the fake CLI's 10s sleep: the timer, not the process, ended the turn.
   assert.ok(elapsed < 8000);
 });
@@ -649,6 +670,7 @@ test("a silent turn is stopped by the stall watchdog", async () => {
   const events: ProviderEvent[] = [];
   const session = createSession(cli, cli.dir, events, {
     limits: { maxTurnMs: 0, stallTimeoutMs: 300 },
+    persistence: { version: 1, data: { doubaoSessionId: "sess-1" } },
   });
 
   await session.prompt(prompt());
@@ -656,6 +678,40 @@ test("a silent turn is stopped by the stall watchdog", async () => {
   const failed = events.find((event) => event.type === "session.turn" && event.state === "failed");
   assert.ok(failed && failed.type === "session.turn");
   assert.equal(failed.error?.code, "TURN_STALLED");
+  assert.deepEqual(session.getPersistence()?.data, { doubaoSessionId: "sess-1" });
+});
+
+test("an explicit not-found result clears a resumed stream-json ID but preserves a fresh one", async (t) => {
+  for (const [resume, code] of [[true, "not_found"], [true, "session_not_found"], [false, "not_found"]] as const) {
+    const cli = fakeCli(`printf '%s\\n' '{"type":"result","is_error":true,"session_id":"s1","error":{"code":"${code}"}}'`);
+    t.after(() => rmSync(cli.dir, { recursive: true, force: true }));
+    const events: ProviderEvent[] = [];
+    const session = createSession(cli, cli.dir, events, {
+      persistence: resume ? { version: 1, data: { doubaoSessionId: "s1" } } : undefined,
+    });
+    await session.prompt(prompt());
+    const saved = events.find((event) => event.type === "session.persistence");
+    assert.deepEqual(saved?.persistence.data, { doubaoSessionId: resume ? null : "s1" });
+    await session.prompt(prompt());
+    const calls = readFileSync(join(cli.dir, "args.log"), "utf8").trim().split("\n");
+    assert.equal(calls[1].includes("--resume s1"), !resume);
+  }
+});
+
+test("an ephemeral stream-json session inherits launch env, applies session overrides and resumes privately", async (t) => {
+  const cli = fakeCli(`printf '%s\\n' "$BASE:$OVERRIDE" > environment.log\n${HAPPY}`);
+  t.after(() => rmSync(cli.dir, { recursive: true, force: true }));
+  const events: ProviderEvent[] = [];
+  const session = createSession(cli, cli.dir, events, {
+    launchEnv: { BASE: "launch", OVERRIDE: "old" },
+    config: { persist: false, env: { OVERRIDE: "session" } },
+  });
+  await session.prompt(prompt());
+  await session.prompt(prompt("second"));
+  assert.equal(readFileSync(join(cli.dir, "environment.log"), "utf8").trim(), "launch:session");
+  assert.match(readFileSync(join(cli.dir, "args.log"), "utf8"), /--resume sess-1/);
+  assert.equal(events.some(({ type }) => type === "session.persistence"), false);
+  assert.equal(session.getPersistence(), undefined);
 });
 
 test("assistant output is capped and marked", async () => {

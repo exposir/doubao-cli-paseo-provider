@@ -1,20 +1,25 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import {
+import fs, {
   chmodSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
+  realpathSync,
   rmSync,
   statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { PassThrough } from "node:stream";
+import { PassThrough, Writable } from "node:stream";
 import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
+import { pathToFileURL } from "node:url";
 import {
   isProviderCapability,
   ProviderEventSchema,
@@ -51,7 +56,7 @@ const CAPABILITIES = [
   "session.can_stop_runtime", "session.launch_wrap", "session.list", "permission", "request.cancel",
 ];
 const MCP = {
-  local: { type: "stdio", command: "node", args: ["server.js"], env: { KEY: "test" } },
+  local: { type: "stdio", command: process.execPath, args: ["server.js"], env: { KEY: "test" } },
   remote: { type: "http", url: "https://example.test/mcp", headers: { Accept: "application/json" } },
   events: { type: "sse", url: "https://example.test/events" },
 } as const satisfies Record<string, NonNullable<Extract<ProviderInput, { type: "session.open" }>["config"]["mcpServers"]>[string]>;
@@ -99,7 +104,7 @@ if (process.env.FAKE_START_CRASH) {
 
 const send = (msg) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...msg }) + "\n");
 const response = (id, result) => send({ id, result });
-const reject = (id, code, message) => send({ id, error: { code, message } });
+const reject = (id, code, message, data) => send({ id, error: { code, message, data } });
 const update = (sessionId, sessionUpdate, fields) => send({ method: "session/update", params: {
   sessionId, update: { sessionUpdate, ...fields },
 } });
@@ -168,7 +173,13 @@ rl.on("line", (line) => {
     return;
   }
   if (!method && id === "permission-1" && pending) {
-    if (pending.scenario === "permission-stall" || msg.result?.outcome.outcome === "cancelled") return;
+    if (pending.scenario === "permission-stall") return;
+    if (msg.result?.outcome.outcome === "cancelled") {
+      if (pending.scenario !== "permission-always-only") return;
+      response(pending.id, { stopReason: "cancelled" });
+      pending = undefined;
+      return;
+    }
     const allowed = msg.result?.outcome.optionId === "allow_once";
     update(pending.sessionId, "tool_call_update", {
       toolCallId: tool.toolCallId, status: allowed ? "completed" : "failed", rawOutput: allowed ? "saved" : "denied",
@@ -192,7 +203,9 @@ rl.on("line", (line) => {
       break;
     case "session/new": {
       const mcpCapabilities = process.env.FAKE_MCP_CAPABILITIES ? JSON.parse(process.env.FAKE_MCP_CAPABILITIES) : {};
-      if ((params.mcpServers ?? []).some((s) => (s.type === "http" && !mcpCapabilities.http) || (s.type === "sse" && !mcpCapabilities.sse))) {
+      if ((params.mcpServers ?? []).some((s) =>
+        (s.type === "http" && !mcpCapabilities.http) || (s.type === "sse" && !mcpCapabilities.sse)
+        || (s.command && !s.command.startsWith("/")))) {
         return reject(id, -32602, "Invalid params: Only stdio MCP servers are supported.");
       }
       const sessionId = newId();
@@ -206,9 +219,23 @@ rl.on("line", (line) => {
         return reject(id, -32602, "Invalid params: Only stdio MCP servers are supported.");
       }
       const { sessionId } = params;
+      if (process.env.FAKE_LOAD_CWD && params.cwd !== process.env.FAKE_LOAD_CWD) {
+        return reject(id, -32602, "The session belongs to a different working directory.");
+      }
       if (sessionId === "needs-login") return reject(id, -32000, "login_required");
       if (sessionId !== "old" && !existsSync(join(dir, "bound-" + sessionId))) {
         return reject(id, -32002, "not_found");
+      }
+      if (process.env.FAKE_LOAD_PROGRESS) {
+        let count = 0;
+        const timer = setInterval(() => {
+          chunk(process.env.FAKE_WRONG_LOAD_ID || sessionId, "agent_message_chunk", "page " + ++count, "p" + count);
+          if (count < 6) return;
+          clearInterval(timer);
+          if (process.env.FAKE_WRONG_LOAD_ID) return;
+          response(id, { modes: modes(), configOptions: options() });
+        }, 120);
+        return;
       }
       chunk(sessionId, "user_message_chunk", "previous ", "u1");
       chunk(sessionId, "user_message_chunk", "question", "u1");
@@ -226,12 +253,14 @@ rl.on("line", (line) => {
         : { sessions: [], nextCursor: "next" });
       break;
     case "session/set_mode":
+      if (!modes().availableModes.some(({ id }) => id === params.modeId)) return reject(id, -32602, "Unknown mode");
       mode = params.modeId;
       update(params.sessionId, "current_mode_update", { currentModeId: mode });
       response(id, {});
       break;
     case "session/set_config_option":
-      if (params.configId === "effort" && !options().some((option) => option.id === "effort")) {
+      if (process.env.FAKE_CONFIG_NOT_FOUND) return reject(id, -32002, "not_found");
+      if (!options().find((option) => option.id === params.configId)?.options.some(({ value }) => value === params.value)) {
         return reject(id, -32602, "Unknown configuration");
       }
       if (params.configId === "model") {
@@ -277,7 +306,7 @@ rl.on("line", (line) => {
         update(sessionId, "config_option_update", { configOptions: options() });
       }
       pending = { id, sessionId, scenario };
-      if (scenario === "wait") return;
+      if (scenario === "wait" || scenario === "slow-cancel" || scenario === "stop-unconfirmed") return;
       if (scenario === "hang") {
         const helper = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
         log({ type: "helper", helperPid: helper.pid });
@@ -290,8 +319,14 @@ rl.on("line", (line) => {
           content: [{ type: "diff", path: "/work/a.ts", oldText: "foo", newText: "bar" }] });
         send({ id: "permission-1", method: "session/request_permission", params: {
           sessionId, toolCall: tool, options: [
+            ...(scenario === "permission-always-first" || scenario === "permission-always-only" ? [
+              { optionId: "allow_always", name: "Always allow", kind: "allow_always" },
+              { optionId: "reject_always", name: "Always reject", kind: "reject_always" },
+            ] : []),
+            ...(scenario === "permission-always-only" ? [] : [
             { optionId: "allow_once", name: "Allow once", kind: "allow_once" },
             { optionId: "reject_once", name: "Reject", kind: "reject_once" },
+            ]),
           ],
         } });
         return;
@@ -366,8 +401,15 @@ rl.on("line", (line) => {
     }
     case "session/cancel":
       if (pending && pending.scenario !== "hang") {
-        response(pending.id, { stopReason: "cancelled" });
+        const { id, scenario } = pending;
         pending = undefined;
+        if (scenario === "slow-cancel") {
+          setTimeout(() => response(id, { stopReason: "cancelled" }), 2700);
+        } else if (scenario === "stop-unconfirmed") {
+          reject(id, -32603, "Cloud stop was not confirmed", { reason: "stop_unconfirmed", phase: "chat_stop" });
+        } else {
+          response(id, { stopReason: "cancelled" });
+        }
       }
       break;
     default:
@@ -893,14 +935,14 @@ test("ACP prompt and MCP conversion use wire-compatible data", () => {
     clientMessageId: "cmd", delivery: "auto", input: { type: "command", name: "compact", arguments: "note" },
   }), [{ type: "text", text: "/compact note" }]);
   assert.deepEqual(toAcpMcpServers(MCP), [
-    { name: "local", command: "node", args: ["server.js"], env: [{ name: "KEY", value: "test" }] },
+    { name: "local", command: process.execPath, args: ["server.js"], env: [{ name: "KEY", value: "test" }] },
   ]);
   assert.deepEqual(toAcpMcpServers(MCP, { http: true }), [
-    { name: "local", command: "node", args: ["server.js"], env: [{ name: "KEY", value: "test" }] },
+    { name: "local", command: process.execPath, args: ["server.js"], env: [{ name: "KEY", value: "test" }] },
     { name: "remote", type: "http", url: "https://example.test/mcp", headers: [{ name: "Accept", value: "application/json" }] },
   ]);
   assert.deepEqual(toAcpMcpServers(MCP, { http: true, sse: true }), [
-    { name: "local", command: "node", args: ["server.js"], env: [{ name: "KEY", value: "test" }] },
+    { name: "local", command: process.execPath, args: ["server.js"], env: [{ name: "KEY", value: "test" }] },
     { name: "remote", type: "http", url: "https://example.test/mcp", headers: [{ name: "Accept", value: "application/json" }] },
     { name: "events", type: "sse", url: "https://example.test/events", headers: [] },
   ]);
@@ -951,6 +993,36 @@ test("ACP JSON-RPC rejects timed out and aborted requests and ignores their late
     '{"jsonrpc":"2.0","id":3,"result":{"value":3}}',
   ].join("\n"));
   assert.deepEqual(await next, { value: 3 });
+});
+
+test("ACP JSON-RPC bounds ongoing progress by an independent hard deadline", async (t) => {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const client = new AcpJsonRpcClient(input, output);
+  const pending = client.request("session/load", {}, {
+    timeoutMs: 160, hardTimeoutMs: 400, isProgress: (method) => method === "session/update",
+  });
+  const timer = setInterval(() => input.write(JSON.stringify({
+    jsonrpc: "2.0", method: "session/update", params: {},
+  }) + "\n"), 30);
+  t.after(() => clearInterval(timer));
+  await assert.rejects(pending, { code: "ACP_REQUEST_TIMEOUT", message: /400 ms deadline/ });
+});
+
+test("ACP JSON-RPC promptly fails pending and subsequent requests when either pipe breaks", async () => {
+  for (const broken of ["stdout", "stdin"] as const) {
+    const input = new PassThrough();
+    const output = broken === "stdin" ? new Writable({
+      write(_chunk, _encoding, callback) { callback(new Error("broken pipe")); },
+    }) : new PassThrough();
+    const client = new AcpJsonRpcClient(input, output);
+    const request = client.request("session/prompt", {});
+    if (broken === "stdout") input.end();
+    const failure = { code: "ACP_RUNTIME_EXIT", message: new RegExp(broken) };
+    const settled = Promise.race([request, delay(1800, "hung", { ref: false })]);
+    await assert.rejects(settled, failure);
+    await assert.rejects(client.request("session/new", {}), failure);
+  }
 });
 
 test("ACP JSON-RPC rejects malformed responses and reports synchronous reverse-handler failures", async () => {
@@ -1146,9 +1218,11 @@ test("ACP systemPrompt and user text share the prompt-byte budget", async (t) =>
   await a.open("large-prompt", {
     config: { systemPrompt: "123456789012345678901234567890" },
   });
-  const failed = await a.run("hello", "large-prompt");
-  assert.equal(failed.state, "failed");
-  assert.equal(failed.error?.code, "PROMPT_TOO_LARGE");
+  await a.connection.send(prompt("hello", "large-prompt"));
+  const { result } = await a.event("session.prompt_result");
+  assert.equal(result.type, "failed");
+  assert.equal(result.error.code, "PROMPT_TOO_LARGE");
+  assert.equal(a.events.some(({ type }) => type === "session.turn"), false);
 });
 
 test("ACP session/load not_found clears stale persistence, warns and falls back to session/new", async (t) => {
@@ -1158,6 +1232,54 @@ test("ACP session/load not_found clears stale persistence, warns and falls back 
   assert.deepEqual((await a.event("session.persistence")).persistence, saved(null));
   assert.equal((await a.event("session.notice")).notice.severity, "warning");
   assert.equal((await a.run("test fallback")).state, "completed");
+});
+
+test("ACP load can outlive its idle deadline while the matching session replays history", async (t) => {
+  const a = await attach(fixture(t, { FAKE_LOAD_PROGRESS: "1" }), { startupTimeoutMs: 400 });
+  await a.open("s", { persistence: saved("old"), history: "replay" });
+  assert.ok(a.events.some((event) => event.type === "timeline.item"
+    && event.item.type === "assistant_message" && event.item.text === "page 6"));
+
+  const other = await attach(fixture(t, {
+    FAKE_LOAD_PROGRESS: "1", FAKE_WRONG_LOAD_ID: "other",
+  }), { startupTimeoutMs: 400 });
+  await other.connection.send({
+    type: "session.open", sessionId: "s", requestId: "open", history: "replay",
+    persistence: saved("old"), config: { cwd: other.dir, env: {}, settings: {}, mcpServers: {}, persist: true },
+  });
+  const failed = await other.event("request.failed");
+  assert.equal(failed.error.code, "ACP_REQUEST_TIMEOUT");
+  assert.match(failed.error.message, /session\/load timed out after 400 ms/);
+  assert.equal(other.events.some(({ type }) => type === "session.persistence"), false);
+});
+
+test("ACP links respect the wire cwd, including a canonical cwd retry for an older session", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "doubao-cwd-alias-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const canonical = join(realpathSync(root), "real");
+  const alias = join(root, "alias");
+  mkdirSync(canonical);
+  symlinkSync(canonical, alias);
+  const filePath = join(alias, "notes.txt");
+  writeFileSync(filePath, "workspace text");
+
+  for (const resumed of [false, true]) {
+    const a = await attach(fixture(t, resumed ? { FAKE_LOAD_CWD: canonical } : {}));
+    await a.open("s", { config: { cwd: alias }, persistence: resumed ? saved("old") : undefined });
+    const loadPaths = a.wire().filter(({ method }) => method === "session/load").map(({ params }) => params?.cwd);
+    assert.deepEqual(loadPaths, resumed ? [alias, canonical] : []);
+    await a.connection.send({
+      type: "session.prompt", sessionId: "s", prompt: {
+        clientMessageId: "file", delivery: "auto", input: { type: "message", content: [
+          { type: "uploaded_file", id: "notes", path: filePath, size: 14, fileName: "notes.txt", mimeType: "text/plain" },
+        ] },
+      },
+    });
+    await a.event("session.turn", ({ state }) => state === "completed");
+    const wire = a.wire().find(({ method }) => method === "session/prompt");
+    const uri = pathToFileURL(join(resumed ? canonical : alias, "notes.txt")).href;
+    assert.deepEqual(wire?.params?.prompt, [{ type: "resource_link", uri, name: "notes.txt" }]);
+  }
 });
 
 test("ACP launches with config.wrap, child environment and MCP servers on new and load", async (t) => {
@@ -1188,6 +1310,30 @@ test("ACP forwards http and sse MCP servers when initialize advertises mcpCapabi
   for (const rpc of a.wire().filter((entry) => entry.method === "session/new" || entry.method === "session/load")) {
     assert.deepEqual(rpc.params?.mcpServers, expected);
   }
+});
+
+test("ACP resolves stdio MCP commands with the effective session PATH and skips invalid entries", async (t) => {
+  const a = await attach(fixture(t, { PATH: "/missing" }));
+  const entry = join(a.dir, "mcp-fixture");
+  writeFileSync(entry, "#!/bin/sh\n", { mode: 0o700 });
+  const warn = t.mock.method(console, "warn", () => {});
+  await a.open("s", { config: {
+    env: { PATH: a.dir },
+    mcpServers: {
+      " path ": { type: "stdio", command: "mcp-fixture" },
+      path: { type: "stdio", command: "./mcp-fixture" },
+      relative: { type: "stdio", command: "./mcp-fixture" },
+      missing: { type: "stdio", command: "no-such-mcp-command" },
+      invalid: { type: "stdio", command: "mcp\0fixture" },
+      " ": { type: "stdio", command: entry },
+    },
+  } });
+  const sent = a.wire().find(({ method }) => method === "session/new");
+  assert.deepEqual(sent?.params?.mcpServers, ["path", "relative"].map((name) => ({
+    name, command: entry, args: [], env: [],
+  })));
+  assert.equal(warn.mock.callCount(), 1);
+  assert.match(String(warn.mock.calls[0].arguments[0]), /duplicate.*missing.*invalid/s);
 });
 
 test("ACP fs/read_text_file serves bounded workspace text with line slicing and rejects unsafe paths", async (t) => {
@@ -1256,6 +1402,23 @@ test("ACP fs/read_text_file rejects invalid ranges, invalid UTF-8, and the wrong
     assert.equal(asRecord(reply?.error)?.code, -32602);
     assert.match(String(asRecord(reply?.error)?.message), expected);
   }
+});
+
+test("ACP file reads do not block opening a FIFO and handle the exact UTF-8 ceiling", {
+  skip: process.platform === "win32",
+}, async (t) => {
+  const a = await attach(fixture(t));
+  await a.open();
+  const fifo = join(a.dir, "fifo");
+  execFileSync("mkfifo", [fifo]);
+  assert.equal((await a.run(`fs-read\n${fifo}`)).state, "completed");
+  assert.match(String(asRecord(a.wire().find(({ id }) => id === "fs-read-1")?.error)?.message), /regular file/);
+
+  const boundary = join(a.dir, "max.txt");
+  const content = "é".repeat(32 * 1024);
+  writeFileSync(boundary, content);
+  assert.equal((await a.run(`fs-read\n${boundary}`)).state, "completed");
+  assert.deepEqual(a.wire().filter(({ id }) => id === "fs-read-1").at(-1)?.result, { content });
 });
 
 test("ACP sends attachment summaries over stdio and never sends an image block", async (t) => {
@@ -1380,6 +1543,66 @@ test("ACP materializes valid images privately and cleans them when the session c
   await a.connection.close();
   assert.equal(existsSync(path), false);
   assert.equal(existsSync(dirname(path)), false);
+});
+
+test("ACP rejects invalid or low-disk image prompts without leaving materialized images", async (t) => {
+  const imageDirectories = () => readdirSync(tmpdir()).filter((name) => name.startsWith("paseo-doubao-img-")).sort();
+  for (const [limits, expectedCode] of [
+    [{ maxPromptBytes: 8 }, "PROMPT_TOO_LARGE"],
+    [{ minFreeDiskBytes: Number.MAX_SAFE_INTEGER }, "DISK_LOW"],
+    [{ maxPromptBytes: 48 }, "PROMPT_TOO_LARGE"],
+  ] as const) {
+    const a = await attach(fixture(t), { limits });
+    await a.open();
+    const before = imageDirectories();
+    await a.connection.send({
+      type: "session.prompt", sessionId: "s", prompt: {
+        clientMessageId: "image", delivery: "auto", input: { type: "message", content: [
+          { type: "image", mimeType: "image/png", data: "TQ==" },
+        ] },
+      },
+    });
+    const { result } = await a.event("session.prompt_result");
+    assert.equal(result.type, "failed");
+    assert.equal(result.error.code, expectedCode);
+    assert.deepEqual(imageDirectories(), before);
+    assert.equal(a.wire().some(({ method }) => method === "session/prompt"), false);
+  }
+});
+
+test("ACP close succeeds and warns if the image directory cannot be removed", async (t) => {
+  const a = await attach(fixture(t));
+  await a.open();
+  await a.connection.send({
+    type: "session.prompt", sessionId: "s", prompt: {
+      clientMessageId: "image", delivery: "auto", input: { type: "message", content: [
+        { type: "image", mimeType: "image/png", data: "TQ==" },
+      ] },
+    },
+  });
+  await a.event("session.turn", ({ state }) => state === "completed");
+  const sent = a.wire().find(({ method }) => method === "session/prompt");
+  const text = String(records(sent?.params?.prompt)[0]?.text);
+  const image = /^\[Attached image: (.+) \(image\/png\)/.exec(text)?.[1];
+  assert.ok(image);
+  const imageDir = dirname(image);
+  const remove = fs.rmSync;
+  const mockRemove = t.mock.method(fs, "rmSync", (...[path, options]: Parameters<typeof fs.rmSync>) => {
+    if (path === imageDir) throw Object.assign(new Error("permission denied"), { code: "EACCES" });
+    remove(path, options);
+  });
+  syncBuiltinESMExports();
+  const warn = t.mock.method(console, "warn", () => {});
+  try {
+    await a.connection.send({ type: "session.close", sessionId: "s", requestId: "close" });
+    await a.event("session.closed");
+    assert.equal(existsSync(image), true);
+    assert.ok(warn.mock.calls.some(({ arguments: args }) => String(args[0]).includes("permission denied")));
+  } finally {
+    mockRemove.mock.restore();
+    syncBuiltinESMExports();
+    rmSync(imageDir, { recursive: true, force: true });
+  }
 });
 
 for (const behavior of ["allow", "deny"] as const) {
@@ -1558,6 +1781,8 @@ test("ACP elicitation cancels unsupported schemas and sessions without permissio
 
   const noPermission = await attach(fixture(t), { capabilities: ["prompt.message"] });
   await noPermission.open("no-permission");
+  const initialize = noPermission.wire().find(({ method }) => method === "initialize");
+  assert.deepEqual(initialize?.params?.clientCapabilities, { fs: { readTextFile: true } });
   const noPermissionFrom = noPermission.events.length;
   await noPermission.connection.send(prompt("elicitation-no-permission", "no-permission"));
   await noPermission.event("session.turn", ({ sessionId, state }) =>
@@ -1578,6 +1803,47 @@ test("ACP close cancels a live turn before closing its process", async (t) => {
   assert.ok(wire.findIndex(({ method }) => method === "session/cancel") < wire.findIndex(({ type }) => type === "exit"));
 });
 
+test("ACP waits for a slow cancel and preserves an unconfirmed stop as an error", async (t) => {
+  const a = await attach(fixture(t));
+  await a.open("s", { persistence: saved("old") });
+  for (const [scenario, expectedState] of [["slow-cancel", "canceled"], ["stop-unconfirmed", "failed"]] as const) {
+    const from = a.events.length;
+    await a.connection.send(prompt(scenario));
+    await waitUntil(() => a.wire().find(({ method, params }) => method === "session/prompt"
+      && records(params?.prompt)[0]?.text === scenario), "prompt receipt");
+    await a.connection.send({ type: "session.interrupt", sessionId: "s", requestId: scenario });
+    const turn = await a.event("session.turn", ({ state }) => state !== "started", from);
+    assert.equal(turn.state, expectedState);
+    if (expectedState === "failed") assert.equal(turn.error?.code, "DOUBAO_STOP_UNCONFIRMED");
+  }
+  assert.equal(a.events.some(({ type }) => type === "session.persistence"), false);
+  assert.equal(a.wire().filter(({ method }) => method === "initialize").length, 1);
+  assert.equal((await a.run("continue same session")).state, "completed");
+  assert.equal(a.wire().filter(({ method }) => method === "session/prompt").at(-1)?.params?.sessionId, "old");
+});
+
+test("ACP default permission responses select a one-shot action and never imply a permanent grant", async (t) => {
+  const a = await attach(fixture(t));
+  await a.open();
+  for (const [scenario, response, expected] of [
+    ["permission-always-first", { behavior: "allow" }, { outcome: "selected", optionId: "allow_once" }],
+    ["permission-always-first", { behavior: "deny" }, { outcome: "selected", optionId: "reject_once" }],
+    ["permission-always-only", { behavior: "allow" }, { outcome: "cancelled" }],
+    ["permission-always-only", { behavior: "deny" }, { outcome: "cancelled" }],
+    ["permission-always-only", { behavior: "allow", selectedActionId: "allow_always" },
+      { outcome: "selected", optionId: "allow_always" }],
+  ] as const) {
+    const from = a.events.length;
+    await a.connection.send(prompt(scenario));
+    const { request } = await a.event("session.permission", () => true, from);
+    await a.connection.send({
+      type: "session.permission", sessionId: "s", permissionId: request.id, response,
+    });
+    await a.event("session.turn", ({ state }) => state !== "started", from);
+    assert.deepEqual(a.wire().filter(({ id }) => id === "permission-1").at(-1)?.result, { outcome: expected });
+  }
+});
+
 test("ACP escalates only after cloud cancellation grace and kills the whole POSIX process group", {
   skip: process.platform === "win32",
 }, async (t) => {
@@ -1590,12 +1856,16 @@ test("ACP escalates only after cloud cancellation grace and kills the whole POSI
   await waitUntil(() => a.wire().find(({ method }) => method === "session/cancel"), "cloud cancellation");
   assert.ok(alive(helper.pid));
   assert.ok(alive(helper.helperPid));
-  await a.event("session.turn", ({ state }) => state === "canceled");
+  await waitUntil(() => a.events.find((event) => event.type === "session.turn" && event.state === "canceled"),
+    "forced cancellation", 8000);
   assert.equal(alive(helper.pid), false);
   await waitUntil(() => !alive(helper.helperPid!), "helper exit");
-  assert.deepEqual((await a.event("session.persistence")).persistence, saved(null));
-  assert.equal((await a.run("fresh session")).state, "completed");
-  assert.equal(a.wire().filter(({ method }) => method === "session/new").length, 1);
+  assert.equal((await a.run("resume after forced cancel")).state, "completed");
+  assert.equal(a.events.some(({ type }) => type === "session.persistence"), false);
+  const reconnect = a.wire().filter(({ method }) => method === "session/load").at(-1);
+  assert.equal(reconnect?.params?.sessionId, "old");
+  assert.notEqual(reconnect?.pid, helper.pid);
+  assert.equal(a.wire().some(({ method }) => method === "session/new"), false);
 });
 
 test("ACP idle reclaim loads a bound session without replay and reapplies selected configuration", async (t) => {
@@ -1657,6 +1927,7 @@ test("ACP startup restore skips an unavailable effort option and accepts the ser
   assert.equal((await a.event("request.failed")).error.code, "DOUBAO_INVALID_ARGUMENTS");
   const config = await a.event("session.config", ({ config }) => config.model === "m2");
   assert.equal(config.config.thinkingOption, undefined);
+  assert.deepEqual(config.config.models.find(({ id }) => id === "m2")?.thinkingOptions, []);
   assert.equal((await a.run("fixed effort")).state, "completed");
 });
 
@@ -1676,6 +1947,36 @@ test("ACP startup restore skips an effort value absent from the model's choices"
     method === "session/set_config_option" && params?.configId === "effort"));
   assert.ok(a.events.some((event) => event.type === "session.config" &&
     event.config.model === "m2" && event.config.thinkingOption === "max"));
+});
+
+test("ACP startup restore skips a retired mode or model but explicit changes stay strict", async (t) => {
+  const a = await attach(fixture(t));
+  await a.open("s", { persistence: saved("old"), config: { mode: "retired-mode", model: "retired-model" } });
+  assert.equal(a.wire().some(({ method }) => method?.startsWith("session/set_")), false);
+  const { config } = await a.event("session.config");
+  assert.equal(config.mode, "default");
+  assert.equal(config.model, "m1");
+  for (const [requestId, changes] of [
+    ["mode", { mode: "retired-mode" }], ["model", { model: "retired-model" }],
+  ] as const) {
+    await a.connection.send({ type: "session.configure", sessionId: "s", requestId, changes });
+    assert.equal((await a.event("request.failed", (event) => event.requestId === requestId)).error.code,
+      "DOUBAO_INVALID_ARGUMENTS");
+  }
+  assert.equal((await a.run("keep the old session")).state, "completed");
+});
+
+test("ACP configure not_found retires the local runtime and reloads the preserved cloud ID", async (t) => {
+  const a = await attach(fixture(t, { FAKE_CONFIG_NOT_FOUND: "1" }));
+  await a.open("s", { persistence: saved("old") });
+  await a.connection.send({
+    type: "session.configure", sessionId: "s", requestId: "model", changes: { model: "m2" },
+  });
+  assert.equal((await a.event("request.failed")).error.code, "DOUBAO_SESSION_NOT_FOUND");
+  assert.equal((await a.run("resume after configure")).state, "completed");
+  assert.equal(a.events.some(({ type }) => type === "session.persistence"), false);
+  assert.deepEqual(a.wire().filter(({ method }) => method === "session/load").map(({ params }) => params?.sessionId),
+    ["old", "old"]);
 });
 
 test("ACP first prompt after zero-turn idle reclaim creates a new native session", async (t) => {
@@ -1705,7 +2006,7 @@ test("ACP falls back and warns when a bound session disappears before hot reload
   assert.deepEqual(methods(a.wire(), load.pid), ["initialize", "session/load", "session/new", "session/prompt"]);
 });
 
-test("ACP cloud errors preserve ID for login and busy, and invalidate it on not_found", async (t) => {
+test("ACP cloud errors preserve ID for login and busy, and reload it after prompt not_found", async (t) => {
   const a = await attach(fixture(t));
   await a.open("s", { persistence: saved("old") });
   for (const [scenario, code] of [["login", "DOUBAO_LOGIN_REQUIRED"], ["busy", "DOUBAO_SESSION_BUSY"]]) {
@@ -1716,11 +2017,12 @@ test("ACP cloud errors preserve ID for login and busy, and invalidate it on not_
   assert.equal((await a.run("rpc-canceled")).state, "canceled");
   const lost = await a.run("missing");
   assert.equal(lost.error?.code, "DOUBAO_SESSION_NOT_FOUND");
-  assert.deepEqual((await a.event("session.persistence")).persistence, saved(null));
   assert.equal((await a.run("after not found")).state, "completed");
+  assert.equal(a.events.some(({ type }) => type === "session.persistence"), false);
+  assert.deepEqual(a.wire().filter(({ method }) => method === "session/load").map(({ params }) => params?.sessionId),
+    ["old", "old"]);
   const prompts = a.wire().filter(({ method }) => method === "session/prompt");
-  assert.ok(prompts.slice(0, -1).every(({ params }) => params?.sessionId === "old"));
-  assert.notEqual(prompts.at(-1)?.params?.sessionId, "old");
+  assert.ok(prompts.every(({ params }) => params?.sessionId === "old"));
 });
 
 test("ACP startup login_required never falls back or clears the persisted ID", async (t) => {

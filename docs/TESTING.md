@@ -12,8 +12,8 @@ Four layers, cheapest first. Each layer is independently runnable.
 ## Unit
 
 `npm test` compiles with `tsc` and runs `node --test` over `dist/test/`. It runs
-252 unit tests, including 70 ACP tests, and skips five live tests by default.
-The same suite runs with the Paseo 0.15.0 and 0.17.6 plugin SDKs. ACP launch wrapping
+272 unit tests, including 82 ACP tests, and skips five live tests by default.
+The same suite runs with the Paseo 0.15.0, 0.17.6, and 0.18.1 plugin SDKs. ACP launch wrapping
 and request cancellation are exercised when the SDK advertises those capabilities.
 
 | File | Covers |
@@ -24,9 +24,9 @@ and request cancellation are exercised when the SDK advertises those capabilitie
 | `args.test.ts` | CLI argument order for fresh and resumed turns |
 | `prompt.test.ts` | text, image, uploaded file, GitHub and forge PR/issue formatting, review comments, unknown attachment types |
 | `errors.test.ts` | stderr cleanup, truncation boundaries, error codes |
-| `session.test.ts` | stream-json state machine, resume, prompt and turn limits, interrupts, shell argument handling, result errors, and `log_id` in Paseo errors and daemon logs |
+| `session.test.ts` | stream-json state machine, resumed IDs, bounded pipe drain and slot release, prompt and turn limits, interrupts, environment overrides, result errors, and `log_id` |
 | `provider.test.ts` | registration, version/launch validation, capability negotiation, catalogue and session-list dispatch, unknown sessions (prompt/configure/close), unnegotiated requests, idempotent close, cache keys, concurrency cap and slot release, catalogue failure fallback, session-list limit clamping |
-| `cli.test.ts` | last-protocol-line extraction over logs, noise and malformed tails |
+| `cli.test.ts` | last-protocol-line extraction, auth and version probes, diagnostics, process-group cleanup |
 | `limits.test.ts` | limit merging, invalid-value fallback, UTF-8-safe truncation, byte-bounded buffers |
 | `tools.test.ts` | tool_use/tool_result extraction, shell/read/edit/search mapping, failed calls, thread_id scoping |
 | `acp.test.ts` | Native ACP v1 mapping and bidirectional JSON-RPC over real stdio to a fake CLI, including `prompt.image` materialization and cleanup, `elicitation/create` questions, `fs/read_text_file` callbacks and cumulative resource-link budgets, command/skill kinds, `systemPrompt` injection, `installation.inspect`, early commands, load/replay and fallback, permissions, watchdogs, graceful cancellation, POSIX group kill, idle reclaim, hot resume, stderr, shared turn cap, prompt/output/disk guards, config, MCP, launch wrapping, auth, catalog and listing |

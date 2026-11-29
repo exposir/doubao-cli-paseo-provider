@@ -38,6 +38,8 @@ export const DEFAULT_LIMITS: Limits = {
   minFreeDiskBytes: 512 * 1024 * 1024,
 };
 
+export const MAX_TIMEOUT_MS = 2_147_483_647;
+
 const ENV_KEYS: ReadonlyArray<readonly [keyof Limits, string]> = [
   ["maxConcurrentTurns", "DOUBAO_PASEO_MAX_TURNS"],
   ["maxTurnMs", "DOUBAO_PASEO_MAX_TURN_MS"],
@@ -70,9 +72,9 @@ export function resolveLimits(partial: Partial<Limits> = {}): Limits {
   const merged = { ...DEFAULT_LIMITS, ...envLimits(), ...partial };
   return {
     maxConcurrentTurns: sanitize(merged.maxConcurrentTurns, DEFAULT_LIMITS.maxConcurrentTurns),
-    maxTurnMs: sanitize(merged.maxTurnMs, DEFAULT_LIMITS.maxTurnMs),
-    stallTimeoutMs: sanitize(merged.stallTimeoutMs, DEFAULT_LIMITS.stallTimeoutMs),
-    idleRuntimeMs: sanitize(merged.idleRuntimeMs, DEFAULT_LIMITS.idleRuntimeMs),
+    maxTurnMs: Math.min(MAX_TIMEOUT_MS, sanitize(merged.maxTurnMs, DEFAULT_LIMITS.maxTurnMs)),
+    stallTimeoutMs: Math.min(MAX_TIMEOUT_MS, sanitize(merged.stallTimeoutMs, DEFAULT_LIMITS.stallTimeoutMs)),
+    idleRuntimeMs: Math.min(MAX_TIMEOUT_MS, sanitize(merged.idleRuntimeMs, DEFAULT_LIMITS.idleRuntimeMs)),
     maxAssistantBytes: sanitize(merged.maxAssistantBytes, DEFAULT_LIMITS.maxAssistantBytes),
     maxStderrBytes: sanitize(merged.maxStderrBytes, DEFAULT_LIMITS.maxStderrBytes),
     maxPromptBytes: sanitize(merged.maxPromptBytes, DEFAULT_LIMITS.maxPromptBytes),

@@ -671,7 +671,7 @@ test("closing a connection during an active turn delivers the canceled turn even
       input: { type: "message", content: [{ type: "text", text: "hi" }] },
     },
   });
-  await waitFor(() => events.some((event) => event.type === "session.persistence"));
+  await waitFor(() => events.some((event) => event.type === "session.turn" && event.state === "started"));
 
   await connection.close();
 

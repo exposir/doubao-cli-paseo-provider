@@ -1,10 +1,12 @@
 import { randomUUID } from "node:crypto";
 import {
-  accessSync,
   chmodSync,
+  closeSync,
   constants as fsConstants,
+  fstatSync,
   mkdtempSync,
-  readFileSync,
+  openSync,
+  readSync,
   realpathSync,
   rmSync,
   statSync,
@@ -19,7 +21,6 @@ import type {
   ProviderConfigChanges,
   ProviderEvent,
   ProviderLaunch,
-  ProviderPermissionRequest,
   ProviderPermissionResponse,
   ProviderPersistence,
   ProviderPrompt,
@@ -27,6 +28,7 @@ import type {
 } from "@getpaseo/plugin/server/provider";
 import {
   acpOptionValues,
+  acpPermissionActions,
   selectedAcpConfigOption,
   asRecord,
   buildAcpElicitationRequest,
@@ -45,10 +47,10 @@ import {
 import { AcpRuntime, settlesWithin } from "./acp-runtime.js";
 import { AcpTimeline } from "./acp-timeline.js";
 import { DoubaoError, errorPayload } from "./errors.js";
-import { requireFreeDisk, type Limits } from "./limits.js";
+import { MAX_TIMEOUT_MS, requireFreeDisk, type Limits } from "./limits.js";
 import { validatePromptText } from "./prompt.js";
 
-const CANCEL_GRACE_MS = 2500;
+const CANCEL_GRACE_MS = 5000;
 const CANCELLED = { outcome: { outcome: "cancelled" } };
 const CANCELLED_ELICITATION = { action: "cancel" };
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
@@ -62,7 +64,7 @@ type RpcObject = Record<string, unknown>;
 type History = "replay" | "skip";
 type Commands = Extract<ProviderEvent, { type: "session.commands" }>["commands"];
 type PendingPermission = {
-  actions: NonNullable<ProviderPermissionRequest["actions"]>;
+  actions: ReturnType<typeof acpPermissionActions>;
   reply: AcpResponder;
 };
 type PendingElicitation = {
@@ -101,6 +103,7 @@ export function acpPersistence(sessionId: string | null): ProviderPersistence {
 export class AcpSession {
   private readonly id: string;
   private readonly config: SessionConfig;
+  private wireCwd: string;
   private readonly limits: Limits;
   private readonly shutdown = new AbortController();
   private readonly pendingPermissions = new Map<string, PendingPermission>();
@@ -132,6 +135,7 @@ export class AcpSession {
   constructor(private readonly options: SessionOptions) {
     this.id = options.id;
     this.config = options.config;
+    this.wireCwd = resolve(this.config.cwd);
     this.limits = options.limits;
     this.sessionId = field(asRecord(options.persistence?.data), "sessionId") || null;
     this.bound = this.sessionId !== null;
@@ -183,19 +187,8 @@ export class AcpSession {
 
   async prompt(prompt: ProviderPrompt): Promise<void> {
     this.requireIdle();
-    let remainingResourceBytes = MAX_TEXT_FILE_BYTES;
-    const rendered = formatAcpPrompt(prompt, {
-      image: (item) => this.materializeImage(item),
-      uploadedFile: (item) => {
-        const resource = this.workspaceResourceLink(item);
-        if (!resource || resource.bytes > remainingResourceBytes) return undefined;
-        remainingResourceBytes -= resource.bytes;
-        return resource.link;
-      },
-    });
-    const blocks = rendered.blocks;
-    const text = rendered.text;
-    validatePromptText(text, this.limits.maxPromptBytes);
+    const preview = formatAcpPrompt(prompt).text;
+    validatePromptText(preview, this.limits.maxPromptBytes);
     this.clearIdleTimer();
 
     // Acquire the session before the first asynchronous operation, including disk checks.
@@ -204,7 +197,7 @@ export class AcpSession {
       id,
       startup: new AbortController(),
       timeline: this.createTimeline(id),
-      completion: Promise.resolve().then(() => this.runTurn(turn, prompt, blocks, text)),
+      completion: Promise.resolve().then(() => this.runTurn(turn, prompt, preview)),
     };
     this.turn = turn;
     try {
@@ -238,7 +231,7 @@ export class AcpSession {
       return;
     }
     const selected = response.selectedActionId === undefined
-      ? pending.actions.find((action) => action.behavior === response.behavior)
+      ? pending.actions.find((action) => action.kind === (response.behavior === "allow" ? "allow_once" : "reject_once"))
       : pending.actions.find((action) => action.id === response.selectedActionId && action.behavior === response.behavior);
     const turn = this.turn;
     if (turn && response.behavior === "deny" && response.interrupt) {
@@ -272,20 +265,43 @@ export class AcpSession {
   private async runTurn(
     turn: ActiveTurn,
     prompt: ProviderPrompt,
-    blocks: AcpPromptBlock[],
-    text: string,
+    preview: string,
   ): Promise<void> {
     let started = false;
     let runtime: AcpRuntime | undefined;
     let state: "completed" | "canceled" | "failed" = "completed";
     let failure: DoubaoError | undefined;
+    const previousImageDir = this.imageDir;
+    const images: string[] = [];
+    const checkAdmission = () => {
+      if (this.closing) throw new DoubaoError("Session is closed", "CLOSED");
+      if (turn.stop) throw turn.stop.error ?? new DoubaoError("Turn canceled before start", "DOUBAO_REQUEST_CANCELLED");
+    };
     try {
       await requireFreeDisk(this.config.cwd, this.limits.minFreeDiskBytes);
-      if (this.closing) throw new DoubaoError("Session is closed", "CLOSED");
-      if (turn.stop) {
-        throw turn.stop.error
-          ?? new DoubaoError("Turn canceled before start", "DOUBAO_REQUEST_CANCELLED");
+      checkAdmission();
+      if (this.limits.maxTurnMs > 0) {
+        turn.deadline = setTimeout(() => this.stopTurn(turn, new DoubaoError(
+          `Turn exceeded the ${this.limits.maxTurnMs} ms limit and was stopped`, "TURN_TIMEOUT",
+        )), this.limits.maxTurnMs);
       }
+      runtime = await this.ensureRuntime("skip", turn.startup.signal);
+      checkAdmission();
+      const header = this.systemPromptHeader(prompt, preview);
+      if (header) validatePromptText(header + preview, this.limits.maxPromptBytes);
+
+      let remainingResourceBytes = MAX_TEXT_FILE_BYTES;
+      const { blocks, text } = formatAcpPrompt(prompt, {
+        image: (item) => this.materializeImage(item, images),
+        uploadedFile: (item) => {
+          const resource = this.workspaceResourceLink(item);
+          if (!resource || resource.bytes > remainingResourceBytes) return undefined;
+          remainingResourceBytes -= resource.bytes;
+          return resource.link;
+        },
+      });
+      validatePromptText((header ?? "") + text, this.limits.maxPromptBytes);
+      const wireBlocks = header ? this.applySystemPrompt(blocks, header) : blocks;
       started = true;
       this.emitItem({ type: "user_message", id: `user:${turn.id}`, text, clientMessageId: prompt.clientMessageId });
       this.options.emit({
@@ -294,15 +310,6 @@ export class AcpSession {
       });
       this.options.emit({ type: "session.turn", sessionId: this.id, turnId: turn.id, state: "started" });
       if (turn.stop) return;
-
-      if (this.limits.maxTurnMs > 0) {
-        turn.deadline = setTimeout(() => this.stopTurn(turn, new DoubaoError(
-          `Turn exceeded the ${this.limits.maxTurnMs} ms limit and was stopped`, "TURN_TIMEOUT",
-        )), this.limits.maxTurnMs);
-      }
-      runtime = await this.ensureRuntime("skip", turn.startup.signal);
-      if (turn.stop) return;
-      const wireBlocks = this.applySystemPrompt(prompt, blocks, text);
       const sessionId = this.sessionId!;
       const response = runtime.rpc.request("session/prompt", { sessionId, prompt: wireBlocks });
       turn.wire = { runtime, sessionId, response };
@@ -318,7 +325,7 @@ export class AcpSession {
         throw new DoubaoError("Doubao ACP prompt returned an invalid stop reason", "ACP_PROTOCOL_ERROR");
       }
     } catch (error) {
-      if (!started) throw error;
+      if (!started) throw turn.stop?.error ?? error;
       await this.recoverIfLost(error);
       const payload = errorPayload(error);
       if (payload.code === "DOUBAO_REQUEST_CANCELLED") {
@@ -338,6 +345,13 @@ export class AcpSession {
       }
       this.cancelPermissions();
       this.cancelElicitations();
+      if (!turn.wire && images.length > 0) {
+        if (previousImageDir) {
+          for (const path of images) removeImagePath(path);
+        } else {
+          this.cleanupImages();
+        }
+      }
       turn.timeline.finish(started ? state : undefined);
       this.turn = undefined;
       this.armIdleTimer();
@@ -353,7 +367,7 @@ export class AcpSession {
 
   private stopTurn(turn: ActiveTurn, error?: DoubaoError): void {
     if (turn.stop) return;
-    turn.stop = { error, done: Promise.resolve().then(async () => {
+    const stop: NonNullable<ActiveTurn["stop"]> = { error, done: Promise.resolve().then(async () => {
       this.cancelPermissions();
       this.cancelElicitations();
       const wire = turn.wire;
@@ -362,11 +376,15 @@ export class AcpSession {
         return;
       }
       wire.runtime.rpc.notify("session/cancel", { sessionId: wire.sessionId });
-      if (await settlesWithin(wire.response, CANCEL_GRACE_MS)) return;
+      const result = wire.response.catch((error: unknown) => {
+        if (error instanceof DoubaoError && error.code === "DOUBAO_STOP_UNCONFIRMED") stop.error = error;
+      });
+      if (await settlesWithin(result, CANCEL_GRACE_MS)) return;
 
-      this.forgetSession();
+      if (!this.bound) this.sessionId = null;
       await this.retireRuntime(true);
     }) };
+    turn.stop = stop;
     clearTimeout(turn.deadline);
     clearTimeout(turn.stall);
   }
@@ -405,12 +423,13 @@ export class AcpSession {
       return;
     }
     turn.timeline.flush();
-    const request = buildAcpPermissionRequest(randomUUID(), params);
-    if (!request.actions?.length) {
+    const actions = acpPermissionActions(params);
+    if (!actions.length) {
       reply.result(CANCELLED);
       return;
     }
-    this.pendingPermissions.set(request.id, { actions: request.actions, reply });
+    const request = buildAcpPermissionRequest(randomUUID(), params, actions);
+    this.pendingPermissions.set(request.id, { actions, reply });
     clearTimeout(turn.stall);
     turn.stall = undefined;
     this.options.emit({ type: "session.permission", sessionId: this.id, request });
@@ -479,27 +498,42 @@ export class AcpSession {
     }
   }
 
-  private readWorkspaceFile(path: string): { realPath: string; content: string } {
-    const root = realpathSync(resolve(this.config.cwd));
-    const realPath = realpathSync(resolve(this.config.cwd, path));
+  private readWorkspaceFile(path: string): { relation: string; content: string } {
+    const root = realpathSync(this.wireCwd);
+    const realPath = realpathSync(resolve(this.wireCwd, path));
     const relation = relative(root, realPath);
     if (relation === ".." || relation.startsWith(`..${sep}`) || isAbsolute(relation)) {
       throw new Error("File is outside the session workspace");
     }
-    const stat = statSync(realPath);
-    if (!stat.isFile()) throw new Error("Path is not a regular file");
-    accessSync(realPath, fsConstants.R_OK);
-    if (stat.size > MAX_TEXT_FILE_BYTES) throw new Error("Text file exceeds 64 KiB");
-    const bytes = readFileSync(realPath);
-    if (bytes.byteLength > MAX_TEXT_FILE_BYTES) throw new Error("Text file exceeds 64 KiB");
-    if (bytes.includes(0)) throw new Error("Binary files are not supported");
-    let content: string;
+    const flags = fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK;
+    const fd = openSync(realPath, flags);
     try {
-      content = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-    } catch {
-      throw new Error("File is not valid UTF-8 text");
+      const stat = fstatSync(fd);
+      if (!stat.isFile()) throw new Error("Path is not a regular file");
+      const current = statSync(realPath);
+      if (current.dev !== stat.dev || current.ino !== stat.ino || realpathSync(realPath) !== realPath) {
+        throw new Error("File path changed while opening it");
+      }
+      if (stat.size > MAX_TEXT_FILE_BYTES) throw new Error("Text file exceeds 64 KiB");
+
+      const buffer = Buffer.allocUnsafe(MAX_TEXT_FILE_BYTES + 1);
+      let length = 0;
+      while (length < buffer.length) {
+        const count = readSync(fd, buffer, length, buffer.length - length, null);
+        if (!count) break;
+        length += count;
+      }
+      if (length > MAX_TEXT_FILE_BYTES) throw new Error("Text file exceeds 64 KiB");
+      const bytes = buffer.subarray(0, length);
+      if (bytes.includes(0)) throw new Error("Binary files are not supported");
+      try {
+        return { relation, content: new TextDecoder("utf-8", { fatal: true }).decode(bytes) };
+      } catch {
+        throw new Error("File is not valid UTF-8 text");
+      }
+    } finally {
+      closeSync(fd);
     }
-    return { realPath, content };
   }
 
   private workspaceResourceLink(
@@ -509,7 +543,7 @@ export class AcpSession {
     try {
       const file = this.readWorkspaceFile(item.path);
       return {
-        link: { type: "resource_link", uri: pathToFileURL(file.realPath).href, name: item.fileName },
+        link: { type: "resource_link", uri: pathToFileURL(join(this.wireCwd, file.relation)).href, name: item.fileName },
         bytes: Buffer.byteLength(file.content),
       };
     } catch {
@@ -517,7 +551,7 @@ export class AcpSession {
     }
   }
 
-  private materializeImage(item: Extract<ProviderContent, { type: "image" }>): string {
+  private materializeImage(item: Extract<ProviderContent, { type: "image" }>, images: string[]): string {
     const fallback = `[Attached image (${item.mimeType})]`;
     const bytes = decodeBase64Image(item.data);
     if (!bytes) return fallback;
@@ -525,8 +559,8 @@ export class AcpSession {
       const dir = this.ensureImageDirectory();
       const extension = imageExtension(item.mimeType);
       const path = join(dir, `image-${++this.imageSequence}.${extension}`);
+      images.push(path);
       writeFileSync(path, bytes, { mode: 0o600 });
-      chmodSync(path, 0o600);
       return `[Attached image: ${path} (${item.mimeType}). Read this image file directly to inspect it.]`;
     } catch {
       return fallback;
@@ -536,7 +570,6 @@ export class AcpSession {
   private ensureImageDirectory(): string {
     if (this.imageDir) return this.imageDir;
     const dir = mkdtempSync(join(tmpdir(), "paseo-doubao-img-"));
-    chmodSync(dir, 0o700);
     sessionImageDirs.add(dir);
     if (!imageExitHookInstalled) {
       imageExitHookInstalled = true;
@@ -552,6 +585,7 @@ export class AcpSession {
       });
     }
     this.imageDir = dir;
+    chmodSync(dir, 0o700);
     return dir;
   }
 
@@ -559,19 +593,16 @@ export class AcpSession {
     if (!this.imageDir) return;
     const dir = this.imageDir;
     this.imageDir = undefined;
-    sessionImageDirs.delete(dir);
-    rmSync(dir, { recursive: true, force: true });
+    if (removeImagePath(dir)) sessionImageDirs.delete(dir);
   }
 
-  private applySystemPrompt(
-    prompt: ProviderPrompt,
-    blocks: AcpPromptBlock[],
-    text: string,
-  ): AcpPromptBlock[] {
+  private systemPromptHeader(prompt: ProviderPrompt, text: string): string | undefined {
     if (!this.systemPromptPending || !this.systemPrompt || this.bound
-      || prompt.input.type !== "message" || text.startsWith("/")) return blocks;
-    const header = `[System instructions]\n${this.systemPrompt}\n\n[User message]\n`;
-    validatePromptText(`${header}${text}`, this.limits.maxPromptBytes);
+      || prompt.input.type !== "message" || text.startsWith("/")) return undefined;
+    return `[System instructions]\n${this.systemPrompt}\n\n[User message]\n`;
+  }
+
+  private applySystemPrompt(blocks: AcpPromptBlock[], header: string): AcpPromptBlock[] {
     if (blocks[0]?.type === "text") {
       return [
         { type: "text", text: `${header}${blocks[0].text}` },
@@ -593,11 +624,13 @@ export class AcpSession {
     let runtime: AcpRuntime | undefined;
     let runtimeFailure: DoubaoError | undefined;
     try {
+      const env = { ...this.options.launch.env, ...this.config.env };
       runtime = new AcpRuntime({
-        launch: { ...this.options.launch, env: { ...this.options.launch.env, ...this.config.env } },
+        launch: { ...this.options.launch, env },
         cwd: this.config.cwd,
         wrap: this.config.wrap,
         maxStderrBytes: this.limits.maxStderrBytes,
+        supportsElicitation: this.options.capabilities.includes("permission"),
         onActivity: () => {
           if (this.turn) this.armStallTimer(this.turn);
         },
@@ -620,21 +653,36 @@ export class AcpSession {
       this.runtime = runtime;
       await runtime.initialize(this.options.startupTimeoutMs, signal);
       const params = {
-        cwd: this.config.cwd,
-        mcpServers: toAcpMcpServers(this.config.mcpServers, runtime.mcpCapabilities),
+        cwd: this.wireCwd,
+        mcpServers: toAcpMcpServers(this.config.mcpServers, runtime.mcpCapabilities, { env, cwd: this.wireCwd }),
       };
       const options = { signal, timeoutMs: this.options.startupTimeoutMs };
       if (this.bound && this.sessionId) {
+        const sessionId = this.sessionId;
         try {
           this.loadPhase = history;
-          if (history === "replay") this.replay = this.createTimeline(`replay:${this.sessionId}`);
-          await runtime.rpc.request("session/load", { sessionId: this.sessionId, ...params }, {
+          if (history === "replay") this.replay = this.createTimeline(`replay:${sessionId}`);
+          const loadOptions = {
             ...options,
-            onResult: (result) => {
+            hardTimeoutMs: Math.min(MAX_TIMEOUT_MS, Math.max(this.options.startupTimeoutMs * 3, 90_000)),
+            isProgress: (method: string, update: RpcObject) =>
+              method === "session/update" && update.sessionId === sessionId && Boolean(asRecord(update.update)),
+            onResult: (result: RpcObject) => {
               this.updateConfig(result);
               this.finishReplay();
             },
-          });
+          };
+          try {
+            await runtime.rpc.request("session/load", { sessionId, ...params }, loadOptions);
+          } catch (error) {
+            const payload = errorPayload(error);
+            if (payload.code !== "DOUBAO_INVALID_ARGUMENTS"
+              || !payload.message.includes("The session belongs to a different working directory.")) throw error;
+            const cwd = realpathSync(this.wireCwd);
+            if (cwd === this.wireCwd) throw error;
+            await runtime.rpc.request("session/load", { sessionId, ...params, cwd }, loadOptions);
+            this.wireCwd = cwd;
+          }
         } catch (error) {
           if (errorPayload(error).code !== "DOUBAO_SESSION_NOT_FOUND") throw error;
           this.forgetSession(true);
@@ -702,7 +750,7 @@ export class AcpSession {
     runtime: AcpRuntime,
     changes: Selection,
     signal: AbortSignal,
-    bestEffortEffort: boolean,
+    bestEffort: boolean,
   ): Promise<void> {
     const options = {
       timeoutMs: this.options.startupTimeoutMs,
@@ -714,7 +762,8 @@ export class AcpSession {
     const model = target("model");
     let effort = target("thinkingOption");
     const sessionId = this.sessionId!;
-    if (mode && mode !== this.configState().mode) {
+    if (mode && mode !== this.configState().mode
+      && (!bestEffort || records(this.modes?.availableModes).some((entry) => entry.id === mode))) {
       await runtime.rpc.request("session/set_mode", { sessionId, modeId: mode }, {
         ...options,
         onResult: (result) => {
@@ -723,10 +772,11 @@ export class AcpSession {
         },
       });
     }
-    if (model && model !== this.configState().model) {
+    const modelOption = selectedAcpConfigOption(this.configOptions, "model", "model");
+    if (model && model !== this.configState().model && (!bestEffort || acpOptionValues(modelOption).includes(model))) {
       await runtime.rpc.request("session/set_config_option", { sessionId, configId: "model", value: model }, options);
     }
-    if (bestEffortEffort) {
+    if (bestEffort) {
       const effortOption = selectedAcpConfigOption(this.configOptions, "effort", "thought_level");
       const values = acpOptionValues(effortOption);
       if (!effortOption || !effort || !values.includes(effort)) effort = undefined;
@@ -813,7 +863,7 @@ export class AcpSession {
 
   private async recoverIfLost(error: unknown): Promise<void> {
     if (!this.sessionId || errorPayload(error).code !== "DOUBAO_SESSION_NOT_FOUND") return;
-    this.forgetSession(true);
+    if (!this.bound) this.sessionId = null;
     await this.retireRuntime();
   }
 
@@ -872,6 +922,16 @@ export class AcpSession {
     this.runtime = undefined;
     this.retiring = runtime.close(force).finally(() => { this.retiring = undefined; });
     return this.retiring;
+  }
+}
+
+function removeImagePath(path: string): boolean {
+  try {
+    rmSync(path, { recursive: true, force: true });
+    return true;
+  } catch (error) {
+    console.warn(`[doubao-provider] could not clean up ACP image path ${path}: ${errorPayload(error).message}`);
+    return false;
   }
 }
 

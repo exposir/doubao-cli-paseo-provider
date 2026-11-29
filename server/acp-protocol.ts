@@ -1,4 +1,6 @@
 import type { Readable, Writable } from "node:stream";
+import { accessSync, constants, statSync } from "node:fs";
+import { delimiter, resolve } from "node:path";
 import type {
   ProviderCatalog,
   ProviderCommand,
@@ -26,6 +28,8 @@ const MAX_LINE_LENGTH = 8 * 1024 * 1024;
 const MAX_EARLY_UPDATES = 4096;
 const MAX_TOOL_BYTES = 64 * 1024;
 const MAX_PERMISSION_DESCRIPTION_CHARS = 240;
+const PIPE_CLOSE_GRACE_MS = 200;
+const ABSOLUTE_MCP_COMMAND = /^(?:\/|[A-Za-z]:[\\/]|\\\\)/u;
 const TRUNCATED = "\n[truncated]";
 const BUILTIN_ACP_COMMANDS = new Set(["init", "review", "compact", "agent-new"]);
 
@@ -124,6 +128,10 @@ export function mapAcpError(error: unknown): DoubaoError {
   const record = asRecord(error);
   const code = typeof record?.code === "number" ? record.code : undefined;
   const message = field(record, "message") || "Doubao ACP request failed";
+  if (code === -32603 && (asRecord(record?.data)?.reason === "stop_unconfirmed"
+    || /stop_unconfirmed|execution could not be confirmed stopped/i.test(message))) {
+    return new DoubaoError(message, "DOUBAO_STOP_UNCONFIRMED");
+  }
   return new DoubaoError(message, ACP_ERROR_CODES.get(code ?? 0) ?? "DOUBAO_ACP_ERROR");
 }
 
@@ -140,12 +148,15 @@ interface ClientHandlers {
 
 interface RequestOptions {
   timeoutMs?: number;
+  hardTimeoutMs?: number;
   signal?: AbortSignal;
   onResult?: (result: RpcObject) => void;
+  isProgress?: (method: string, params: RpcObject) => boolean;
 }
 
 interface PendingRequest {
   finish(error: unknown, result?: RpcObject): void;
+  progress?: (method: string, params: RpcObject) => void;
 }
 
 /** A bidirectional JSON-RPC connection over Doubao's newline-delimited stdio. */
@@ -154,6 +165,7 @@ export class AcpJsonRpcClient {
   private readonly pending = new Map<number, PendingRequest>();
   private nextId = 0;
   private failure?: DoubaoError;
+  private pipeTimer?: NodeJS.Timeout;
   private earlyUpdates?: { frames: RpcObject[]; bytes: number };
 
   constructor(
@@ -162,16 +174,18 @@ export class AcpJsonRpcClient {
     private readonly handlers: ClientHandlers = {},
   ) {
     input.on("data", (chunk: Buffer) => this.read(() => this.parser.push(chunk)));
-    input.once("end", () => this.read(() => this.parser.end()));
+    input.once("end", () => {
+      this.read(() => this.parser.end());
+      this.pipeClosed("Doubao ACP stdout ended");
+    });
     input.on("error", (error: Error) => this.protocolError(error));
-    // A CLI that exits can close its stdin before all stderr reaches the runtime.
-    output.on("error", () => {});
+    output.on("error", (error: Error) => this.pipeClosed(`Doubao ACP stdin failed: ${error.message}`));
   }
 
   request(method: string, params: RpcObject, options: RequestOptions = {}): Promise<RpcObject> {
     return new Promise((resolve, reject) => {
       if (this.failure) return reject(this.failure);
-      const { signal, timeoutMs, onResult } = options;
+      const { signal, timeoutMs, hardTimeoutMs, onResult, isProgress } = options;
       if (signal?.aborted) return reject(signal.reason);
 
       const id = ++this.nextId;
@@ -179,9 +193,13 @@ export class AcpJsonRpcClient {
       const timer = timeoutMs && timeoutMs > 0 ? setTimeout(() => {
         finish(new DoubaoError(`Doubao ACP ${method} timed out after ${timeoutMs} ms`, "ACP_REQUEST_TIMEOUT"));
       }, timeoutMs) : undefined;
+      const hardTimer = hardTimeoutMs && hardTimeoutMs > 0 ? setTimeout(() => {
+        finish(new DoubaoError(`Doubao ACP ${method} exceeded its ${hardTimeoutMs} ms deadline`, "ACP_REQUEST_TIMEOUT"));
+      }, hardTimeoutMs) : undefined;
       const finish = (error: unknown, result?: RpcObject) => {
         if (!this.pending.delete(id)) return;
         clearTimeout(timer);
+        clearTimeout(hardTimer);
         signal?.removeEventListener("abort", abort);
         if (!result) return reject(error);
         try {
@@ -193,7 +211,12 @@ export class AcpJsonRpcClient {
         }
       };
 
-      this.pending.set(id, { finish });
+      this.pending.set(id, {
+        finish,
+        ...(timer && isProgress ? { progress: (method: string, params: RpcObject) => {
+          if (isProgress(method, params)) timer.refresh();
+        } } : {}),
+      });
       signal?.addEventListener("abort", abort, { once: true });
       try {
         this.write({ id, method, params });
@@ -236,13 +259,35 @@ export class AcpJsonRpcClient {
   fail(error: DoubaoError): void {
     if (this.failure) return;
     this.failure = error;
+    clearTimeout(this.pipeTimer);
     for (const pending of this.pending.values()) pending.finish(error);
     this.earlyUpdates = undefined;
   }
 
   private write(message: RpcObject): void {
-    if (this.failure || this.output.destroyed || this.output.writableEnded) return;
-    this.output.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\n");
+    if (this.failure) return;
+    if (this.output.destroyed || this.output.writableEnded) {
+      this.pipeClosed("Doubao ACP stdin is closed");
+      return;
+    }
+    const frame = JSON.stringify({ jsonrpc: "2.0", ...message }) + "\n";
+    try {
+      this.output.write(frame, (error) => {
+        if (error) this.pipeClosed(`Doubao ACP stdin failed: ${error.message}`);
+      });
+    } catch (error) {
+      this.pipeClosed(`Doubao ACP stdin failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  private pipeClosed(message: string): void {
+    if (this.failure || this.pipeTimer) return;
+    // Allow child.close to supply its exit code and drain its stderr first.
+    this.pipeTimer = setTimeout(() => {
+      const failure = new DoubaoError(message, "ACP_RUNTIME_EXIT");
+      this.fail(failure);
+      this.handlers.protocolError?.(failure);
+    }, PIPE_CLOSE_GRACE_MS);
   }
 
   private read(parse: () => unknown[]): void {
@@ -272,6 +317,7 @@ export class AcpJsonRpcClient {
       if (typeof id === "string" || typeof id === "number") {
         this.reverseRequest(id, method, params);
       } else if (id === undefined) {
+        for (const pending of this.pending.values()) pending.progress?.(method, params);
         const early = this.earlyUpdates;
         if (method === "session/update" && early) {
           early.bytes += Buffer.byteLength(JSON.stringify(params));
@@ -373,16 +419,52 @@ export interface AcpMcpCapabilities {
 export function toAcpMcpServers(
   servers: ProviderSessionConfig["mcpServers"],
   capabilities: AcpMcpCapabilities = {},
+  options?: { env?: Record<string, string>; cwd?: string },
 ): RpcObject[] {
   const pairs = (values?: Record<string, string>) =>
     Object.entries(values ?? {}).map(([name, value]) => ({ name, value }));
-  return Object.entries(servers).flatMap(([name, server]): RpcObject[] => {
-    if (server.type === "stdio") {
-      return [{ name, command: server.command, args: server.args ?? [], env: pairs(server.env) }];
-    }
+  const names = new Set<string>();
+  const skipped: string[] = [];
+  const result = Object.entries(servers).flatMap(([key, server]): RpcObject[] => {
     if (server.type === "http" && capabilities.http !== true) return [];
     if (server.type === "sse" && capabilities.sse !== true) return [];
+    const name = key.trim();
+    if (!name || names.has(name)) {
+      skipped.push(`${JSON.stringify(key)} (empty or duplicate name)`);
+      return [];
+    }
+    if (server.type === "stdio") {
+      const command = options ? resolveMcpCommand(server.command, options) : server.command;
+      if (!command || command.includes("\0") || !ABSOLUTE_MCP_COMMAND.test(command)) {
+        skipped.push(`${JSON.stringify(key)} (unresolvable command)`);
+        return [];
+      }
+      names.add(name);
+      return [{ name, command, args: server.args ?? [], env: pairs(server.env) }];
+    }
+    names.add(name);
     return [{ type: server.type, name, url: server.url, headers: pairs(server.headers) }];
+  });
+  if (skipped.length) console.warn(`[doubao-provider] skipped ACP MCP servers: ${skipped.join(", ")}`);
+  return result;
+}
+
+function resolveMcpCommand(command: string, options: { env?: Record<string, string>; cwd?: string }): string | undefined {
+  if (!command || command.includes("\0")) return undefined;
+  if (ABSOLUTE_MCP_COMMAND.test(command)) return command;
+  const cwd = options.cwd ?? process.cwd();
+  const path = options.env?.PATH ?? options.env?.Path ?? process.env.PATH ?? "";
+  const candidates = /[\\/]/.test(command)
+    ? [resolve(cwd, command.replace(/\\/g, "/"))]
+    : path.split(delimiter).map((dir) => resolve(cwd, dir, command));
+  return candidates.find((candidate) => {
+    try {
+      if (!statSync(candidate).isFile()) return false;
+      if (process.platform !== "win32") accessSync(candidate, constants.X_OK);
+      return true;
+    } catch {
+      return false;
+    }
   });
 }
 
@@ -417,8 +499,11 @@ export function mapAcpConfig(
     models: modelChoices.length > 0 ? modelChoices.map((choice) => ({
       ...catalog.models.find((entry) => entry.id === choice.id),
       ...choice,
-      ...(choice.id === modelId && effortChoices.length > 0
-        ? { thinkingOptions: effortChoices, defaultThinkingOptionId: catalogModel?.defaultThinkingOptionId }
+      ...(choice.id === modelId
+        ? {
+          thinkingOptions: effortChoices,
+          defaultThinkingOptionId: effortChoices.find(({ id }) => id === catalogModel?.defaultThinkingOptionId)?.id,
+        }
         : {}),
     })) : catalog.models,
     modes: modeChoices.length > 0 ? modeChoices : catalog.modes,
@@ -569,7 +654,29 @@ function numeric(record: RpcObject | undefined, ...keys: string[]): number | und
   return undefined;
 }
 
-export function buildAcpPermissionRequest(id: string, params: RpcObject): ProviderPermissionRequest {
+type AcpPermissionKind = "allow_once" | "allow_always" | "reject_once" | "reject_always";
+type AcpPermissionAction = NonNullable<ProviderPermissionRequest["actions"]>[number] & { kind: AcpPermissionKind };
+const ACP_PERMISSION_KINDS = new Set<string>(["allow_once", "allow_always", "reject_once", "reject_always"]);
+
+export function acpPermissionActions(params: RpcObject): AcpPermissionAction[] {
+  return records(params.options).flatMap((option) => {
+    const id = field(option, "optionId");
+    const kind = field(option, "kind");
+    if (!id || !kind || !ACP_PERMISSION_KINDS.has(kind)) return [];
+    return [{
+      id,
+      kind: kind as AcpPermissionKind,
+      label: field(option, "name") || id,
+      behavior: kind.startsWith("allow_") ? "allow" : "deny",
+    }];
+  });
+}
+
+export function buildAcpPermissionRequest(
+  id: string,
+  params: RpcObject,
+  actions = acpPermissionActions(params),
+): ProviderPermissionRequest {
   const call = asRecord(params.toolCall) ?? {};
   const tool = buildAcpToolItem(call, id);
   const description = permissionDescription(tool.detail, call);
@@ -582,16 +689,7 @@ export function buildAcpPermissionRequest(id: string, params: RpcObject): Provid
     ...(description && description !== normalizedName ? { description } : {}),
     detail: tool.detail,
     input: asRecord(boundedJson(call.rawInput)) as ProviderPermissionRequest["input"],
-    actions: records(params.options).flatMap((option) => {
-      const optionId = field(option, "optionId");
-      const kind = field(option, "kind");
-      if (!optionId || !kind || !["allow_once", "allow_always", "reject_once", "reject_always"].includes(kind)) return [];
-      return [{
-        id: optionId,
-        label: field(option, "name") || optionId,
-        behavior: kind.startsWith("allow_") ? "allow" : "deny",
-      }];
-    }),
+    actions: actions.map(({ id, label, behavior }) => ({ id, label, behavior })),
   };
 }
 

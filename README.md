@@ -73,7 +73,7 @@ doubao --resume <native-id> -p - --output-format stream-json \
 
 | Requirement | Version |
 | --- | --- |
-| Paseo | >= 0.15.0 (typechecked against 0.15.0 and 0.17.6) |
+| Paseo | >= 0.15.0 (typechecked against 0.15.0, 0.17.6, and 0.18.1) |
 | Node | >= 22 |
 | Doubao CLI | installed and logged in (`doubao auth status` exits 0) |
 
@@ -172,11 +172,12 @@ paseo permit allow <agent-id>
   `search`, `fetch`, `think`, `switch_mode`).
 - After five minutes of inactivity, the provider reclaims the ACP process (~150 MB typical
   RSS). The next prompt or configuration change loads a bound session without replay and reapplies
-  its selected configuration (skipping unavailable effort levels on fixed-effort models). A
+  its selected configuration where the server still offers those choices. A
   zero-turn session gets a new native ID because Doubao persists it after its first completed turn.
 - Interrupts, timeouts, and session close resolve pending approvals/questions and send
-  `session/cancel`. An unresponsive turn gets 2.5 seconds before the provider kills the local
-  POSIX process group. Startup and crash failures include bounded stderr.
+  `session/cancel`. After five seconds without a reply, the provider stops the local POSIX process
+  group and retains the ID of any bound session for the next load. Startup and crash failures
+  include bounded stderr.
 - The negotiated `prompt.image` capability turns image attachments into session-private
   temporary files (up to 20 MiB decoded per image, `0600` files inside a `0700` directory,
   cleaned up on session close and process exit) referenced for Doubao's native Read tool. The
@@ -243,9 +244,9 @@ See [docs/TESTING.md](docs/TESTING.md) for the full matrix and environment varia
 
 ## Compatibility and status
 
-- Paseo plugin SDK: verified (`typecheck + test`) against **0.17.6** (252/252 unit tests) and **0.15.0** (251/251 unit tests; 1 `request.cancel` test skipped because 0.15.0 does not advertise that capability); daemon E2E / live ACP verified on **0.17.4**, **0.17.6**, and **0.18.1** (including negotiated `mcpCapabilities` filtering for Paseo 0.18.1's injected HTTP/SSE MCP).
+- Type checking and unit tests cover Paseo SDK **0.15.0**, **0.17.6**, and **0.18.1**. Earlier daemon E2E and live ACP runs covered **0.17.4**, **0.17.6**, and **0.18.1**, including HTTP/SSE MCP capability filtering on 0.18.1.
 - Doubao CLI: **2.38.4** (live cloud verified on Linux and macOS).
-- Tests & coverage: **252 unit tests** (including **70 ACP tests**) + **5 live CLI tests** — **257/257 passing** with `DOUBAO_LIVE=1` (0 failed, 0 skipped). Server V8 coverage (`dist/server/*.js`): **96.90% lines / 87.43% branches / 96.46% functions**.
+- The suite has **272 unit tests**, including **82 ACP tests**, and **5 live CLI tests** gated by `DOUBAO_LIVE=1`. The 0.15.0 SDK skips one unit test for request cancellation because it lacks that capability.
 - Live ACP verification (Doubao 2.38.4 + Paseo 0.17.6): dual-transport daemon E2E, multi-step web search + 15 consecutive interactive `Bash` approvals via `paseo permit`, real `elicitation/create` single-select question round-trip, real 64×64 PNG color vision via `prompt.image` (with temp file/dir cleanup verified), workspace `resource_link` + `fs/read_text_file`, `command`/`skill` classification, `systemPrompt` injection, `installation.inspect` version probing, idle eviction + transparent `session/load` hot reload, and live `session/cancel` interrupt with zero orphan processes.
 - Scenarios (`stream-json`): **8/8** — quick answer, news search, file write, code reading, multi-turn, image, long task with a concurrency probe.
 - Soak (`stream-json`): **20 turns**, daemon RSS flat (166 MB peak, 0 MB growth), zero leaked processes, resume after restart.

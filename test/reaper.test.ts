@@ -95,7 +95,7 @@ test("stopProcess terminates the child and its spawned subprocess group", async 
   const pidFile = join(dir, "grandchild.pid");
   writeFileSync(
     launcher,
-    `#!/usr/bin/env bash
+    `#!/bin/sh
 "${process.execPath}" -e "setTimeout(() => {}, 30000)" &
 echo $! > "${pidFile}"
 wait

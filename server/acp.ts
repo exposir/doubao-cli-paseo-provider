@@ -24,9 +24,9 @@ import {
   type DoubaoProviderRegistration,
 } from "./cli.js";
 import { DoubaoError, errorPayload } from "./errors.js";
-import { resolveLimits, withTurnSlot, type Limits } from "./limits.js";
+import { MAX_TIMEOUT_MS, resolveLimits, withTurnSlot, type Limits } from "./limits.js";
 
-const STARTUP_TIMEOUT_MS = 20_000;
+const STARTUP_TIMEOUT_MS = 35_000;
 const SESSION_SCAN_LIMIT = 500;
 const CAPABILITIES = [
   "prompt.message",
@@ -57,8 +57,9 @@ export function createDoubaoAcpProvider(
   reapStaleChildrenOnce();
   const limits = resolveLimits(options.limits);
   const command = options.command ?? ["doubao", "acp", "serve"] as const;
-  const timeout = options.startupTimeoutMs && options.startupTimeoutMs > 0
-    ? options.startupTimeoutMs : STARTUP_TIMEOUT_MS;
+  const requestedTimeout = options.startupTimeoutMs ?? STARTUP_TIMEOUT_MS;
+  const timeout = Number.isFinite(requestedTimeout) && requestedTimeout >= 1
+    ? Math.min(MAX_TIMEOUT_MS, Math.floor(requestedTimeout)) : STARTUP_TIMEOUT_MS;
   return {
     id: "doubao",
     label: "Doubao CLI",
@@ -73,8 +74,8 @@ export function createDoubaoAcpProvider(
       return checkDoubaoAuth(launch);
     },
 
-    async getCatalogCacheKey({ launch }) {
-      return launch ? catalogCacheKey(modelLaunch(launch)) : undefined;
+    async getCatalogCacheKey({ launch, cwd }: { launch?: ProviderLaunch; cwd?: string }) {
+      return launch ? catalogCacheKey(modelLaunch(launch), cwd) : undefined;
     },
 
     async connect(request) {

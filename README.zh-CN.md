@@ -72,7 +72,7 @@ doubao --resume <原生id> -p - --output-format stream-json \
 
 | 项 | 版本 |
 | --- | --- |
-| Paseo | >= 0.15.0（已对 0.15.0 和 0.17.6 做类型检查） |
+| Paseo | >= 0.15.0（已对 0.15.0、0.17.6 和 0.18.1 做类型检查） |
 | Node | >= 22 |
 | 豆包 CLI | 已安装并登录（`doubao auth status` 退出码为 0） |
 
@@ -162,8 +162,8 @@ paseo permit allow <agent-id>
 ```
 
 - 新会话就绪时即可看到 `/compact` 等命令和账号 Skills。ACP 同时支持 `stdio` MCP 透传、交互式工具审批（`paseo permit ls` 展示实际命令/路径摘要）、思考流、计划和完整工具卡片（`shell`、`read`、`write`、`edit`、`search`、`fetch`、`think`、`switch_mode`）。
-- 默认空闲五分钟后回收进程（典型 RSS 约 150 MB）。下次发消息或改配置时，已绑定云端的会话自动加载并恢复所选配置（固定 effort 模型自动跳过不适用档位），跳过历史回放。零轮会话会重建，豆包在首轮完成后才持久化原生 ID。
-- 中断、超时和关闭会话时，先结束待审批请求与待答表单并发送 `session/cancel`。若云端在 2.5 秒内仍无响应，驱动会强杀本地 POSIX 进程组。启动失败和异常退出会附上有字节上限的 stderr。
+- 默认空闲五分钟后回收进程（典型 RSS 约 150 MB）。下次发消息或改配置时，已绑定云端的会话自动加载，恢复服务端仍提供的配置选项，跳过历史回放。零轮会话会重建，豆包在首轮完成后才持久化原生 ID。
+- 中断、超时和关闭会话时，先结束待审批请求与待答表单并发送 `session/cancel`。若五秒内仍无回包，驱动会强杀本地 POSIX 进程组，并保留已绑定的会话 ID 供下次加载。启动失败和异常退出会附上有字节上限的 stderr。
 - 协商 `prompt.image` 后，图片附件会写入会话私有临时文件（单图解码上限 20 MiB，目录权限 `0700`、文件权限 `0600`，会话关闭及进程退出自动清理），以文本路径交给豆包原生 Read 工具以视觉方式读取。线上内容只使用 text 和 `resource_link`，不会发送 ACP `image` 块。
 - `elicitation/create` 映射为 Paseo 原生交互问题（`kind: "question"`），支持单选、多选、自由文本和自定义 `:text` 回答。`fs/read_text_file` 在 64 KiB 内读取工作区文本，多个 `resource_link` 共用同一轮 64 KiB 累计预算，超限、二进制或工作区外文件自动安全回退为文本摘要。
 - `init`、`review`、`compact`、`agent-new` 与云端 Skills 会分别标记为 `command` 和 `skill`。新未绑定会话的首条普通消息注入一次 `systemPrompt`（保持用户时间线干净），斜杠命令和续聊会话会跳过注入。
@@ -213,9 +213,9 @@ npm run scenarios # 日常任务、图片、长任务、并发上限
 
 ## 兼容性与状态
 
-- Paseo 插件 SDK：已对 **0.17.6**（252/252 单测）和 **0.15.0**（251/251 单测，1 条 `request.cancel` 用例按 SDK 能力门控跳过）完成类型检查与全量单测；daemon E2E 与实机 ACP 已在 **0.17.4**、**0.17.6** 与 **0.18.1** 验证通过（含按 `mcpCapabilities` 过滤 Paseo 0.18.1 自动注入的 HTTP/SSE MCP）。
+- Paseo 插件 SDK **0.15.0**、**0.17.6** 与 **0.18.1** 均已通过类型检查和单测。先前的 daemon E2E 与实机 ACP 已在 **0.17.4**、**0.17.6** 与 **0.18.1** 验证，覆盖 0.18.1 注入的 HTTP/SSE MCP 能力过滤。
 - 豆包 CLI：**2.38.4**（Linux 与 macOS 实网全链路验证）。
-- 测试与覆盖率：**252 个单测**（含 **70 个 ACP 用例**）+ **5 个真实 CLI 用例**，`DOUBAO_LIVE=1` 下 **257/257 全部通过**（0 失败 0 跳过）；服务端 V8 覆盖率（`dist/server/*.js`）：**行 96.90% / 分支 87.43% / 函数 96.46%**。
+- 测试包含 **272 个单测**（含 **82 个 ACP 用例**）和由 `DOUBAO_LIVE=1` 启用的 **5 个真实 CLI 用例**。0.15.0 SDK 缺少请求取消能力，对应单测会跳过。
 - 实网 ACP 深度验证（豆包 2.38.4 + Paseo 0.17.6）：双传输 daemon E2E、多轮联网搜新闻 + 15 次连续 `Bash` 审批（`paseo permit`）、真实 `elicitation/create` 单选表单回环、真实 64×64 PNG 颜色视觉识别（`prompt.image` 及临时文件/目录清理验证）、工作区 `resource_link` + `fs/read_text_file`、`command`/`skill` 分类、`systemPrompt` 注入、`installation.inspect` 版本探测、空闲回收后 `session/load` 透明热重载，以及实网 `session/cancel` 中断且零孤儿进程。
 - 场景（`stream-json`）：**8/8** 通过——快问快答、新闻搜索、写文件、读代码、多轮回忆、图片、长任务 + 并发探针。
 - Soak（`stream-json`）：**20 轮**，daemon RSS 平稳（峰值 166 MB，增长 0 MB），零残留进程，重启后仍能续聊。

@@ -31,6 +31,17 @@ test("resolveLimits rejects negative, NaN and infinite values", () => {
   assert.equal(limits.maxPromptBytes, DEFAULT_LIMITS.maxPromptBytes);
 });
 
+test("turn, stall and idle timeouts stay within Node's timer range", () => {
+  const limits = resolveLimits({
+    maxTurnMs: 2 ** 32,
+    stallTimeoutMs: 2 ** 33,
+    idleRuntimeMs: Number.MAX_SAFE_INTEGER,
+  });
+  assert.equal(limits.maxTurnMs, 2_147_483_647);
+  assert.equal(limits.stallTimeoutMs, 2_147_483_647);
+  assert.equal(limits.idleRuntimeMs, 2_147_483_647);
+});
+
 test("truncateUtf8 leaves short text alone", () => {
   assert.equal(truncateUtf8("橘猫", 100), "橘猫");
 });

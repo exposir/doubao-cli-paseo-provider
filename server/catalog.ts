@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { resolve } from "node:path";
 import type {
   ProviderCatalog,
   ProviderLaunch,
@@ -42,10 +43,10 @@ interface SharedProbe {
 }
 const inflight = new Map<string, SharedProbe>();
 
-export function catalogCacheKey(launch: ProviderLaunch): string {
+export function catalogCacheKey(launch: ProviderLaunch, cwd?: string): string {
   const env = Object.entries(launch.env ?? {}).sort(([a], [b]) => a.localeCompare(b));
   return createHash("sha256")
-    .update(JSON.stringify([launch.command, launch.args, env]))
+    .update(JSON.stringify([launch.command, launch.args, env, resolve(cwd ?? process.cwd())]))
     .digest("hex");
 }
 
@@ -78,7 +79,7 @@ export async function loadCatalog(
   options: CatalogOptions = {},
 ): Promise<ProviderCatalog> {
   options.signal?.throwIfAborted();
-  const key = catalogCacheKey(launch);
+  const key = catalogCacheKey(launch, options.cwd);
   const ttl = options.ttlMs ?? CACHE_TTL_MS;
   const now = Date.now();
 
@@ -87,7 +88,7 @@ export async function loadCatalog(
     if (hit && now - hit.at < ttl) return hit.value;
 
     const running = inflight.get(key);
-    if (running) return waitForProbe(running, options.signal);
+    if (running) return waitForProbe(key, running, options.signal);
   }
 
   const controller = new AbortController();
@@ -100,7 +101,7 @@ export async function loadCatalog(
   probe.promise = discoverCatalog(launch, { ...options, signal: controller.signal })
     .then((catalog) => {
       // Do not poison the TTL cache with an empty fallback when a transient probe returns nothing.
-      if (catalog.models.length > 0) {
+      if (!controller.signal.aborted && catalog.models.length > 0) {
         cache.set(key, { value: catalog, at: Date.now() });
       }
       return catalog;
@@ -115,10 +116,10 @@ export async function loadCatalog(
     });
 
   inflight.set(key, probe);
-  return waitForProbe(probe, options.signal);
+  return waitForProbe(key, probe, options.signal);
 }
 
-function waitForProbe(probe: SharedProbe, signal?: AbortSignal): Promise<ProviderCatalog> {
+function waitForProbe(key: string, probe: SharedProbe, signal?: AbortSignal): Promise<ProviderCatalog> {
   probe.waiters += 1;
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -127,7 +128,10 @@ function waitForProbe(probe: SharedProbe, signal?: AbortSignal): Promise<Provide
       settled = true;
       signal?.removeEventListener("abort", abort);
       probe.waiters -= 1;
-      if (probe.waiters === 0 && !probe.settled) probe.controller.abort();
+      if (probe.waiters === 0 && !probe.settled) {
+        if (inflight.get(key) === probe) inflight.delete(key);
+        probe.controller.abort();
+      }
       return true;
     };
     const abort = () => {
@@ -212,8 +216,8 @@ export function parseModels(payload: Record<string, unknown> | null): ProviderMo
       id: model.id,
       label: typeof model.name === "string" && model.name ? model.name : model.id,
       isDefault: model.is_default === true,
-      ...(thinkingOptions.length > 0 ? { thinkingOptions } : {}),
-      ...(defaultEffort ? { defaultThinkingOptionId: defaultEffort } : {}),
+      thinkingOptions,
+      ...(defaultEffort && efforts.includes(defaultEffort) ? { defaultThinkingOptionId: defaultEffort } : {}),
     });
   }
 

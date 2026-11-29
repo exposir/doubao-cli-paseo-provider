@@ -11,8 +11,8 @@ import type {
 /** Discovery commands must never be able to hang the provider catalogue. */
 export const DEFAULT_PROBE_TIMEOUT_MS = 20_000;
 const MAX_OUTPUT_BYTES = 8 * 1024 * 1024;
-const AUTH_TIMEOUT_MS = 5000;
-const VERSION_TIMEOUT_MS = 5000;
+const AUTH_TIMEOUT_MS = 15_000;
+const VERSION_TIMEOUT_MS = 10_000;
 
 export const DOUBAO_DOCS_URL = "https://github.com/exposir/doubao-cli-paseo-provider";
 const DOUBAO_INSTALL_URL = `${DOUBAO_DOCS_URL}#install`;
@@ -121,18 +121,25 @@ export async function checkDoubaoAuth(launch: ProviderLaunch | undefined): Promi
       diagnostic: "doubao was not found on PATH. Install the Doubao CLI and make sure it is reachable.",
     };
   }
+  const signal = AbortSignal.timeout(AUTH_TIMEOUT_MS);
   try {
     await execCommand(launch.command, [...baseCliArgs(launch.args), "auth", "status"], {
       env: probeEnv(launch.env),
-      timeout: AUTH_TIMEOUT_MS,
+      signal,
       maxBuffer: 1024 * 1024,
     });
     return { available: true };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
+    const result = error as { code?: string | number };
+    const diagnostic = signal.aborted
+      ? `Doubao auth status timed out after ${AUTH_TIMEOUT_MS} ms — Doubao CLI service may still be starting.`
+      : result?.code === 4 || /login_required/i.test(message)
+        ? "Doubao CLI requires login. Run `doubao login` in a terminal."
+        : `Doubao is installed but not usable (auth status failed: ${message})`;
     return {
       available: false,
-      diagnostic: `doubao is installed but not usable (${message}). Run \`doubao login\` in a terminal.`,
+      diagnostic,
     };
   }
 }
@@ -400,7 +407,10 @@ export function spawnTurn(
 
 /** Ask politely, then force. Doubao spawns helper processes, so signal the whole process group. */
 export async function stopProcess(child: ChildProcess, graceMs = 3000): Promise<void> {
-  if (child.exitCode !== null || child.signalCode !== null) return;
+  if (child.exitCode !== null || child.signalCode !== null) {
+    signalProcessGroup(child, "SIGKILL");
+    return;
+  }
 
   const exited = new Promise<void>((resolve) => {
     child.once("close", () => resolve());

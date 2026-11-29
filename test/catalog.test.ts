@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, mkdtempSync, readFileSync, writeFileSync, existsSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, writeFileSync, existsSync, mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ProviderLaunch } from "@getpaseo/plugin/server/provider";
@@ -67,6 +67,15 @@ test("parseModels tolerates a missing payload", () => {
   assert.deepEqual(parseModels({ result: {} }), []);
 });
 
+test("models without selectable effort explicitly advertise an empty option list", () => {
+  const models = parseModels({ result: { models: [
+    { id: "fixed", efforts: [], default_effort: "high" },
+    { id: "missing" },
+  ] } });
+  assert.deepEqual(models.map((model) => model.thinkingOptions), [[], []]);
+  assert.equal(models[0]?.defaultThinkingOptionId, undefined);
+});
+
 test("fallback catalogue exposes the three CLI permission modes", () => {
   const catalog = fallbackCatalog();
   assert.deepEqual(catalog.models, []);
@@ -82,6 +91,22 @@ test("catalogCacheKey is stable and separates environments", () => {
   const base = { command: "doubao", args: [], env: { A: "1", B: "2" } };
   assert.equal(catalogCacheKey(base), catalogCacheKey({ ...base, env: { B: "2", A: "1" } }));
   assert.notEqual(catalogCacheKey(base), catalogCacheKey({ ...base, env: { A: "1", B: "3" } }));
+});
+
+test("catalog cache and probe flights respect the working directory", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "doubao-catalog-workspace-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const command = join(dir, "doubao");
+  writeFileSync(command, `#!/bin/sh
+printf '{"result":{"models":[{"id":"%s"}]}}\\n' "$(basename "$PWD")"
+`, { mode: 0o700 });
+  const launch = { command, args: [], env: {} };
+  const directories = ["alpha", "beta"].map((name) => join(dir, name));
+  directories.forEach((cwd) => mkdirSync(cwd));
+  for (let pass = 0; pass < 2; pass++) {
+    const catalogs = await Promise.all(directories.map((cwd) => loadCatalog(launch, { cwd })));
+    assert.deepEqual(catalogs.map(({ models }) => models[0]?.id), ["alpha", "beta"]);
+  }
 });
 
 test("buildCatalog uses the default model and its default effort", () => {
@@ -276,7 +301,7 @@ test("one canceled catalog waiter does not abort a shared probe", async () => {
 
 test("all canceled catalog waiters abort the shared CLI probe", async () => {
   clearCatalogCache();
-  const { launch, dir } = slowCli("5");
+  const { launch, dir } = slowCli("1");
   const firstController = new AbortController();
   const secondController = new AbortController();
 
@@ -286,13 +311,13 @@ test("all canceled catalog waiters abort the shared CLI probe", async () => {
   firstController.abort(new Error("first canceled"));
   secondController.abort(new Error("second canceled"));
 
-  await assert.rejects(first, /first canceled/);
-  await assert.rejects(second, /second canceled/);
+  const firstRejected = assert.rejects(first, /first canceled/);
+  const secondRejected = assert.rejects(second, /second canceled/);
+  const recovered = loadCatalog(launch);
+  await Promise.all([firstRejected, secondRejected]);
   await waitUntil(() => existsSync(join(dir, "aborted")), 5000);
-  await new Promise((resolve) => setTimeout(resolve, 50));
 
-  const recovered = await loadCatalog(launch);
-  assert.equal(recovered.models[0].id, "m1");
+  assert.equal((await recovered).models[0].id, "m1");
   assert.equal(callCount(dir), 2);
 });
 

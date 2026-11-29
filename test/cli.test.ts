@@ -1,16 +1,21 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { once } from "node:events";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import type { ProviderLaunch } from "@getpaseo/plugin/server/provider";
 import {
   baseCliArgs,
+  checkDoubaoAuth,
   doubaoProviderInstallation,
   hasAcpFlag,
   inspectDoubaoInstallation,
   lastJsonObject,
   readDoubaoVersion,
+  spawnTurn,
+  stopProcess,
 } from "../server/cli.js";
 
 test("lastJsonObject takes the last protocol line, not the first", () => {
@@ -111,6 +116,46 @@ test("version probes rethrow an aborted signal", async () => {
     launch: { ...launch, resolved: true },
     signal: controller.signal,
   }), abortError);
+});
+
+test("discovery tolerates slow startup and separates auth timeouts from expired login", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "doubao-auth-probe-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const command = join(dir, "doubao");
+  writeFileSync(command, `#!/bin/sh
+case "$CASE" in
+  cold-auth) exec /bin/sleep 5.5 ;;
+  slow-version) /bin/sleep 5.5 && echo "doubao 2.38.4" ;;
+  auth-timeout) exec /bin/sleep 30 ;;
+  signed-out) echo login_required >&2; exit 4 ;;
+esac
+`, { mode: 0o700 });
+  const launch = (scenario: string) => ({ command, args: ["acp", "serve"], env: { CASE: scenario } });
+  const [cold, version, timeout, signedOut] = await Promise.all([
+    checkDoubaoAuth(launch("cold-auth")),
+    readDoubaoVersion(launch("slow-version")),
+    checkDoubaoAuth(launch("auth-timeout")),
+    checkDoubaoAuth(launch("signed-out")),
+  ]);
+  assert.deepEqual(cold, { available: true });
+  assert.equal(version, "2.38.4");
+  assert.equal(timeout.available, false);
+  assert.match(timeout.diagnostic ?? "", /timed out after 15000 ms.*service may still be starting/);
+  assert.doesNotMatch(timeout.diagnostic ?? "", /doubao login/);
+  assert.equal(signedOut.available, false);
+  assert.match(signedOut.diagnostic ?? "", /doubao login/);
+});
+
+test("stopProcess signals the group even when the launcher has already exited", {
+  skip: process.platform === "win32",
+}, async () => {
+  const child = spawnTurn({ command: "/bin/sh", args: ["-c", "/bin/sleep 3 & exit 0"], env: {} }, []);
+  const closed = once(child, "close");
+  await once(child, "exit");
+  await stopProcess(child);
+  assert.equal(await Promise.race([
+    closed.then(() => true), delay(1800, false, { ref: false }),
+  ]), true);
 });
 
 function versionCli(exitCode: number, output: string) {

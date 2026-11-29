@@ -24,6 +24,7 @@ interface RuntimeOptions {
   cwd?: string;
   wrap?: readonly [string, ...string[]];
   maxStderrBytes: number;
+  supportsElicitation?: boolean;
   handlers?: ConstructorParameters<typeof AcpJsonRpcClient>[2];
   onFailure?(error: DoubaoError): void;
   onActivity?(): void;
@@ -37,6 +38,7 @@ export class AcpRuntime {
   private readonly exited: Promise<void>;
   private closing?: Promise<void>;
   private didExit = false;
+  private readonly supportsElicitation: boolean;
   private capabilities: AcpMcpCapabilities = {};
 
   get mcpCapabilities(): Readonly<AcpMcpCapabilities> {
@@ -46,11 +48,12 @@ export class AcpRuntime {
   constructor(options: RuntimeOptions) {
     const child = spawnAcpProcess(options.launch, options.cwd, options.wrap);
     this.child = child;
+    this.supportsElicitation = options.supportsElicitation === true;
     this.stderr = new BoundedText(options.maxStderrBytes);
     this.rpc = new AcpJsonRpcClient(child.stdout!, child.stdin!, {
       ...options.handlers,
       protocolError: (error) => {
-        options.onFailure?.(this.withDiagnostic(error));
+        if (!this.closing) options.onFailure?.(this.withDiagnostic(error));
         void this.close(true);
       },
     });
@@ -85,7 +88,7 @@ export class AcpRuntime {
       protocolVersion: 1,
       clientCapabilities: {
         fs: { readTextFile: true },
-        elicitation: { form: {} },
+        ...(this.supportsElicitation ? { elicitation: { form: {} } } : {}),
       },
       clientInfo: { name: "paseo", version: "1" },
     }, { timeoutMs, signal });
