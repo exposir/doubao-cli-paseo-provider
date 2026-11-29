@@ -55,7 +55,7 @@ test(
       prompt: {
         clientMessageId: "msg-1",
         delivery: "auto",
-        input: { type: "message", content: [{ type: "text", text: "只回复两个字：OK" }] },
+        input: { type: "message", content: [{ type: "text", text: "只回复两个英文字母：OK" }] },
       },
     });
 
