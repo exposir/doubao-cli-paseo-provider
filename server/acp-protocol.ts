@@ -614,11 +614,11 @@ export function buildAcpToolItem(call: RpcObject, id: string): ToolItem {
 }
 
 function toolKind(kind: string | undefined, name: string, input: RpcObject | undefined): string {
-  if (kind === "execute") return "shell";
+  if (kind === "execute" || field(input, "command", "cmd")) return "shell";
   if (kind === "delete") return "edit";
   if (kind === "edit" && /^(write|create)/i.test(name)) return "write";
   if (kind && kind !== "other") return kind;
-  if (field(input, "command", "cmd") || /bash|shell|exec/i.test(name)) return "shell";
+  if (/bash|shell|exec/i.test(name)) return "shell";
   if (/edit|replace|patch/i.test(name)) return "edit";
   if (/^read/i.test(name)) return "read";
   if (/^(write|create)/i.test(name)) return "write";
@@ -791,26 +791,41 @@ export function buildAcpElicitationResponse(
       continue;
     }
 
-    const values = rawAnswer.split(",").map((value) => value.trim()).filter(Boolean);
-    const matched: string[] = [];
-    const unmatched: string[] = [];
-    for (const value of values) {
-      const match = question.options.find((option) => option.label === value || option.value === value);
-      if (match) {
-        if (!matched.includes(match.value)) matched.push(match.value);
-      } else {
-        unmatched.push(value);
-      }
-    }
-    if (matched.length === 0 && unmatched.length > 0 && !question.allowOther) {
-      return { action: "cancel" };
-    }
+    const parsed = parseMultiSelectAnswer(rawAnswer, question.options);
+    if (!parsed) return { action: "cancel" };
+    const { matched, unmatched } = parsed;
+    if (unmatched && !question.allowOther) return { action: "cancel" };
     content[question.id] = matched;
-    if (unmatched.length > 0 && question.allowOther) {
-      content[`${question.id}:text`] = unmatched.join(", ");
+    if (unmatched && question.allowOther) {
+      content[`${question.id}:text`] = unmatched;
     }
   }
   return { action: "accept", content };
+}
+
+function parseMultiSelectAnswer(
+  rawAnswer: string,
+  options: AcpQuestion["options"],
+): { matched: string[]; unmatched: string } | null {
+  const candidates = options.flatMap((option) => [
+    { text: option.label, value: option.value },
+    { text: option.value, value: option.value },
+  ]).sort((left, right) => right.text.length - left.text.length);
+  let remaining = rawAnswer.trim();
+  const matched: string[] = [];
+
+  while (remaining) {
+    const candidate = candidates.find(({ text }) =>
+      remaining.startsWith(text)
+      && (remaining.length === text.length || remaining.slice(text.length).startsWith(", ")));
+    if (!candidate) break;
+    if (!matched.includes(candidate.value)) matched.push(candidate.value);
+    remaining = remaining.slice(candidate.text.length);
+    if (!remaining) return { matched, unmatched: "" };
+    if (!remaining.startsWith(", ")) break;
+    remaining = remaining.slice(2);
+  }
+  return remaining && !matched.length ? null : { matched, unmatched: remaining };
 }
 
 function permissionDescription(detail: ProviderToolCallDetail, call: RpcObject): string | undefined {

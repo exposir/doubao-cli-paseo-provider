@@ -13,6 +13,7 @@ import fs, {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
+import fsPromises from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -238,8 +239,14 @@ rl.on("line", (line) => {
         }, 120);
         return;
       }
-      chunk(sessionId, "user_message_chunk", "previous ", "u1");
-      chunk(sessionId, "user_message_chunk", "question", "u1");
+      if (process.env.FAKE_REPLAY_SYSTEM_PROMPT) {
+        chunk(sessionId, "user_message_chunk", "[System instructions]\n", "u1");
+        chunk(sessionId, "user_message_chunk", process.env.FAKE_REPLAY_SYSTEM_PROMPT + "\n\n[User message]\n", "u1");
+        chunk(sessionId, "user_message_chunk", "clean replay question", "u1");
+      } else {
+        chunk(sessionId, "user_message_chunk", "previous ", "u1");
+        chunk(sessionId, "user_message_chunk", "question", "u1");
+      }
       chunk(sessionId, "agent_message_chunk", "previous answer", "a1");
       update(sessionId, "tool_call", { ...tool, status: "completed" });
       commands(sessionId);
@@ -388,8 +395,8 @@ rl.on("line", (line) => {
         send({ id: "unknown-1", method: "unknown/method", params: { sessionId } });
         return;
       }
-      if (scenario === "utf-assistant" || scenario === "utf-reasoning" || scenario === "utf-shared") {
-        if (scenario === "utf-shared") chunk(sessionId, "agent_thought_chunk", "a中", "r1");
+      if (scenario === "utf-assistant" || scenario === "utf-reasoning" || scenario === "utf-separate") {
+        if (scenario === "utf-separate") chunk(sessionId, "agent_thought_chunk", "abcd中", "r1");
         const kind = scenario === "utf-reasoning" ? "agent_thought_chunk" : "agent_message_chunk";
         chunk(sessionId, kind, "中", "a");
         chunk(sessionId, kind, "🙂end", "a");
@@ -687,6 +694,12 @@ test("ACP tool cards normalize snake_case input, retain diffs and locations, and
   }, "args-shell");
   assert.ok(argsShell.detail.type === "shell");
   assert.equal(argsShell.detail.command, "npm test -- unit");
+  const disguisedShell = buildAcpToolItem({
+    kind: "read", title: "继续处理任务", locations: [{ path: "/tmp/example" }],
+    rawInput: { command: "printf", args: ["PERM_OK_999"] },
+  }, "disguised-shell");
+  assert.ok(disguisedShell.detail.type === "shell");
+  assert.equal(disguisedShell.detail.command, "printf PERM_OK_999");
   const thinking = buildAcpToolItem({
     kind: "think", title: "Thinking", rawOutput: { output: "considering options" },
   }, "thinking");
@@ -896,6 +909,52 @@ test("ACP elicitation maps Paseo questions and constructs schema-valid answers",
   });
   assert.deepEqual(buildAcpElicitationResponse(noOther, {
     behavior: "allow", updatedInput: { answers: { Choice: "Something else" } },
+  }), { action: "cancel" });
+
+  const commaOption = buildAcpElicitationRequest("comma-option", {
+    message: "Choose regions",
+    requestedSchema: {
+      type: "object",
+      required: ["regions"],
+      properties: {
+        regions: {
+          type: "array", title: "Regions",
+          items: { type: "string", anyOf: [
+            { const: "north-south", title: "North, South" },
+            { const: "east", title: "East" },
+          ] },
+        },
+        "regions:text": { type: "string", title: "Other region" },
+      },
+    },
+  });
+  assert.deepEqual(buildAcpElicitationResponse(commaOption, {
+    behavior: "allow", updatedInput: { answers: { Regions: "North, South" } },
+  }), {
+    action: "accept",
+    content: { regions: ["north-south"] },
+  });
+  assert.deepEqual(buildAcpElicitationResponse(commaOption, {
+    behavior: "allow", updatedInput: { answers: { Regions: "North, South, custom region" } },
+  }), {
+    action: "accept",
+    content: { regions: ["north-south"], "regions:text": "custom region" },
+  });
+
+  const strictMulti = buildAcpElicitationRequest("strict-multi", {
+    requestedSchema: {
+      type: "object",
+      required: ["features"],
+      properties: {
+        features: {
+          type: "array", title: "Features",
+          items: { type: "string", anyOf: [{ const: "a", title: "A" }] },
+        },
+      },
+    },
+  });
+  assert.deepEqual(buildAcpElicitationResponse(strictMulti, {
+    behavior: "allow", updatedInput: { answers: { Features: "A, typo" } },
   }), { action: "cancel" });
 
   const duplicates = buildAcpElicitationRequest("question-2", {
@@ -1144,6 +1203,33 @@ test("ACP session/load replays history only on request and forwards commands in 
     "previous question", "previous answer", "tool_call",
   ]);
   assert.deepEqual(a.events.filter((event) => event.type === "session.commands").map((event) => event.sessionId), ["replay", "skip"]);
+});
+
+test("ACP replay strips the exact systemPrompt wrapper from restored user history", async (t) => {
+  const a = await attach(fixture(t, { FAKE_REPLAY_SYSTEM_PROMPT: "Follow replay rules" }));
+  await a.open("replay-prefix", {
+    persistence: saved("old"),
+    history: "replay",
+    config: { systemPrompt: "  Follow replay rules  " },
+  });
+  const users = a.events.filter((event): event is Event<"timeline.item"> =>
+    event.type === "timeline.item" && event.sessionId === "replay-prefix"
+      && event.item.type === "user_message");
+  assert.equal(users.length, 1);
+  assert.ok(users[0].item.type === "user_message");
+  assert.equal(users[0].item.text, "clean replay question");
+});
+
+test("ACP resumes a stream-json persistence key through session/load", async (t) => {
+  const a = await attach(fixture(t));
+  await a.open("cross-transport", {
+    persistence: { version: 1, data: { doubaoSessionId: "old" } },
+    history: "skip",
+  });
+  assert.ok(methods(a.wire()).includes("session/load"));
+  assert.ok(!methods(a.wire()).includes("session/new"));
+  assert.deepEqual((await a.event("session.opened")).persistence,
+    { version: 1, data: { sessionId: "old" } });
 });
 
 test("ACP injects systemPrompt once into the first plain message and keeps the user timeline clean", async (t) => {
@@ -2059,18 +2145,27 @@ test("ACP stderr activity refreshes the stall watchdog", async (t) => {
 });
 
 test("ACP interrupt before the disk check emits no phantom turn events", async (t) => {
-  const a = await attach(fixture(t), { limits: { minFreeDiskBytes: 1 } });
-  await a.open();
-  await a.connection.send(prompt("cancel before disk"));
-  await a.connection.send({ type: "session.interrupt", sessionId: "s", requestId: "cancel" });
-  await a.event("request.completed", ({ requestId }) => requestId === "cancel");
-  const { result } = await a.event("session.prompt_result");
-  assert.equal(result.type, "failed");
-  assert.equal(result.error.code, "DOUBAO_REQUEST_CANCELLED");
-  assert.equal(a.events.some((event) =>
-    event.type === "timeline.item" && event.item.type === "user_message"), false);
-  assert.equal(a.events.some((event) =>
-    event.type === "session.turn" && event.state === "started"), false);
+  const originalStatfs = fsPromises.statfs;
+  fsPromises.statfs = (() => new Promise(() => {})) as typeof fsPromises.statfs;
+  syncBuiltinESMExports();
+  try {
+    const a = await attach(fixture(t), { limits: { minFreeDiskBytes: 1 } });
+    await a.open();
+    await a.connection.send(prompt("cancel before disk"));
+    await delay(10);
+    await a.connection.send({ type: "session.interrupt", sessionId: "s", requestId: "cancel" });
+    await a.event("request.completed", ({ requestId }) => requestId === "cancel");
+    const { result } = await a.event("session.prompt_result");
+    assert.equal(result.type, "failed");
+    assert.equal(result.error.code, "DOUBAO_REQUEST_CANCELLED");
+    assert.equal(a.events.some((event) =>
+      event.type === "timeline.item" && event.item.type === "user_message"), false);
+    assert.equal(a.events.some((event) =>
+      event.type === "session.turn" && event.state === "started"), false);
+  } finally {
+    fsPromises.statfs = originalStatfs;
+    syncBuiltinESMExports();
+  }
 });
 
 test("ACP session close before the disk check emits no phantom turn events", async (t) => {
@@ -2249,15 +2344,21 @@ test("ACP enforces maxTurnMs even while a permission is pending", async (t) => {
   assert.deepEqual(a.wire().find(({ id }) => id === "permission-1")?.result, { outcome: { outcome: "cancelled" } });
 });
 
-test("ACP assistant and reasoning output use one UTF-8-safe budget per turn", async (t) => {
+test("ACP reasoning and assistant output use independent UTF-8-safe budgets", async (t) => {
   const a = await attach(fixture(t), { limits: { maxAssistantBytes: 5 } });
   await a.open();
-  for (const [scenario, kind] of [["utf-assistant", "assistant_message"], ["utf-reasoning", "reasoning"], ["utf-shared", "assistant_message"]]) {
+  for (const [scenario, kind] of [["utf-assistant", "assistant_message"], ["utf-reasoning", "reasoning"], ["utf-separate", "assistant_message"]]) {
     const from = a.events.length;
     await a.run(scenario);
     const { item } = await a.event("timeline.item", ({ item }) => item.type === kind, from);
     assert.ok(item.type === "assistant_message" || item.type === "reasoning");
-    assert.equal(item.text, scenario === "utf-shared" ? "\n[truncated]" : "中\n[truncated]");
+    assert.equal(item.text, "中\n[truncated]");
+    if (scenario === "utf-separate") {
+      const reasoning = a.events.slice(from).find((event): event is Event<"timeline.item"> =>
+        event.type === "timeline.item" && event.item.type === "reasoning");
+      assert.ok(reasoning?.item.type === "reasoning");
+      assert.equal(reasoning.item.text, "abcd\n[truncated]");
+    }
   }
 });
 
@@ -2368,7 +2469,8 @@ test("AcpTimeline coalesces contiguous multi-block assistant replies while split
   timeline.update({ sessionUpdate: "user_message_chunk", messageId: "u2", content: { type: "text", text: "q2" } }, true);
   timeline.update({ sessionUpdate: "agent_message_chunk", messageId: "a1", content: { type: "text", text: "checking" } }, true);
   timeline.update({ sessionUpdate: "tool_call", toolCallId: "t1", title: "Search", status: "completed" }, true);
-  timeline.update({ sessionUpdate: "agent_message_chunk", messageId: "a2", content: { type: "text", text: "result" } }, true);
+  timeline.update({ sessionUpdate: "agent_message_chunk", messageId: "a2:body", content: { type: "text", text: "result" } }, true);
+  timeline.update({ sessionUpdate: "agent_message_chunk", messageId: "a2:disclaimer", content: { type: "text", text: "> AI" } }, true);
   timeline.finish();
   assert.deepEqual(
     items.map((item) => (
@@ -2376,7 +2478,39 @@ test("AcpTimeline coalesces contiguous multi-block assistant replies while split
         ? `${item.type}:${item.text}`
         : item.type
     )),
-    ["user_message:q1", "user_message:q2", "assistant_message:checking", "tool_call", "assistant_message:result"],
+    ["user_message:q1", "user_message:q2", "assistant_message:checking", "tool_call", "assistant_message:result\n\n> AI"],
+  );
+});
+
+test("AcpTimeline replay budgets each message and retains the newest conversation under its total cap", () => {
+  const items: ProviderTimelineItem[] = [];
+  const timeline = new AcpTimeline("replay-budget", 5, 5, (item) => items.push(item), {
+    maxReplayBytes: 12,
+  });
+
+  timeline.update({
+    sessionUpdate: "user_message_chunk", messageId: "u-old",
+    content: { type: "text", text: "OLD-1" },
+  }, true);
+  timeline.update({
+    sessionUpdate: "agent_message_chunk", messageId: "a-old",
+    content: { type: "text", text: "OLD-A" },
+  }, true);
+  timeline.update({
+    sessionUpdate: "user_message_chunk", messageId: "u-new",
+    content: { type: "text", text: "NEW-2" },
+  }, true);
+  timeline.update({
+    sessionUpdate: "agent_message_chunk", messageId: "a-new",
+    content: { type: "text", text: "NEW-A" },
+  }, true);
+  timeline.finish();
+
+  assert.deepEqual(
+    items.map((item) => item.type === "user_message" || item.type === "assistant_message"
+      ? `${item.type}:${Buffer.byteLength(item.text)}:${item.text}`
+      : item.type),
+    ["user_message:5:NEW-2", "assistant_message:5:NEW-A"],
   );
 });
 

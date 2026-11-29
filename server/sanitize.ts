@@ -88,20 +88,30 @@ function renderInteractionAsk(questions: readonly ParsedQuestion[]): string {
  */
 export class InteractionAskSanitizer {
   private pending = "";
+  private afterTagPending = "";
   private lineBuffer = "";
   private fence: { char: "`" | "~"; length: number } | null = null;
+  private inlineCodeTicks: number | null = null;
+  private backtickRun = 0;
   private lastChar = "";
 
   push(chunk: string): string {
     if (!chunk) return "";
+    let out = "";
+    if (this.afterTagPending) {
+      const rendered = this.afterTagPending;
+      this.afterTagPending = "";
+      out += this.emitRaw(rendered);
+      if (!startsWithNewline(chunk)) out += this.emitRaw("\n\n");
+    }
+
     let input = this.pending + chunk;
     this.pending = "";
-    let out = "";
 
     while (input.length > 0) {
       // Currently buffering inside an opened <interaction_ask> tag.
-      if (input.startsWith(OPEN_TAG) && !this.fence && this.lastChar !== "`") {
-        const closeIndex = input.indexOf(CLOSE_TAG, OPEN_TAG.length);
+      if (input.startsWith(OPEN_TAG) && !this.isProtectedCodeContext()) {
+        const closeIndex = findJsonCloseTag(input, OPEN_TAG.length);
         if (closeIndex < 0) {
           if (Buffer.byteLength(input) <= MAX_PENDING_TAG_BYTES) {
             this.pending = input;
@@ -115,13 +125,19 @@ export class InteractionAskSanitizer {
         const payload = input.slice(OPEN_TAG.length, closeIndex);
         const rawTag = input.slice(0, closeIndex + CLOSE_TAG.length);
         const questions = parseInteractionAsk(payload);
+        const rendered = questions
+          ? `${this.lastChar && this.lastChar !== "\n" ? "\n\n" : ""}${renderInteractionAsk(questions)}`
+          : rawTag;
+        input = input.slice(closeIndex + CLOSE_TAG.length);
         if (questions) {
-          const lead = this.lastChar && this.lastChar !== "\n" ? "\n\n" : "";
-          out += this.emitRaw(lead + renderInteractionAsk(questions));
+          if (!input) {
+            this.afterTagPending = rendered;
+            break;
+          }
+          out += this.emitRaw(rendered + (startsWithNewline(input) ? "" : "\n\n"));
         } else {
           out += this.emitRaw(rawTag);
         }
-        input = input.slice(closeIndex + CLOSE_TAG.length);
         continue;
       }
 
@@ -136,8 +152,8 @@ export class InteractionAskSanitizer {
         input = input.slice(lt);
       }
 
-      // Inside a code fence or immediately after inline backtick, treat `<` literally.
-      if (this.fence || this.lastChar === "`") {
+      // Preserve code fences, inline code spans, and four-space code blocks verbatim.
+      if (this.isProtectedCodeContext()) {
         out += this.emitRaw("<");
         input = input.slice(1);
         continue;
@@ -159,16 +175,20 @@ export class InteractionAskSanitizer {
   }
 
   finish(): string {
-    if (!this.pending) return "";
-    const rest = this.pending;
+    let rest = this.afterTagPending + this.pending;
+    this.afterTagPending = "";
     this.pending = "";
+    if (!rest) return "";
     return this.emitRaw(rest);
   }
 
   reset(): void {
     this.pending = "";
+    this.afterTagPending = "";
     this.lineBuffer = "";
     this.fence = null;
+    this.inlineCodeTicks = null;
+    this.backtickRun = 0;
     this.lastChar = "";
   }
 
@@ -178,13 +198,35 @@ export class InteractionAskSanitizer {
       const ch = text[i];
       this.lastChar = ch;
       if (ch === "\n") {
+        this.finishBacktickRun();
         this.updateFence(this.lineBuffer);
         this.lineBuffer = "";
+        this.inlineCodeTicks = null;
+        this.backtickRun = 0;
+      } else if (ch === "`") {
+        this.lineBuffer += ch;
+        this.backtickRun += 1;
       } else {
+        this.finishBacktickRun();
         this.lineBuffer += ch;
       }
     }
     return text;
+  }
+
+  private isProtectedCodeContext(): boolean {
+    this.finishBacktickRun();
+    return Boolean(this.fence || this.inlineCodeTicks !== null || isIndentedCodeLine(this.lineBuffer));
+  }
+
+  private finishBacktickRun(): void {
+    if (this.backtickRun <= 0) return;
+    if (this.inlineCodeTicks === null) {
+      this.inlineCodeTicks = this.backtickRun;
+    } else if (this.backtickRun === this.inlineCodeTicks) {
+      this.inlineCodeTicks = null;
+    }
+    this.backtickRun = 0;
   }
 
   private updateFence(line: string): void {
@@ -206,6 +248,41 @@ export class InteractionAskSanitizer {
       this.fence = null;
     }
   }
+}
+
+function findJsonCloseTag(input: string, start: number): number {
+  let inString = false;
+  let escaped = false;
+  for (let index = start; index < input.length; index += 1) {
+    const ch = input[index];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+    if (input.startsWith(CLOSE_TAG, index)) return index;
+  }
+  return -1;
+}
+
+function startsWithNewline(text: string): boolean {
+  return text.startsWith("\n") || text.startsWith("\r");
+}
+
+function isIndentedCodeLine(line: string): boolean {
+  const trimmed = line.replace(/\r$/, "");
+  if (trimmed.startsWith("\t")) return true;
+  if (!trimmed.startsWith("    ")) return false;
+  return !/^(?:[-+*]|\d+[.)])\s+/.test(trimmed.slice(4));
 }
 
 /** One-shot helper for complete assistant snapshots (e.g. stream-json assistant/result). */

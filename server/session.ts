@@ -92,10 +92,12 @@ export class Session {
   private turn: TurnState | null = null;
   private turnId: string | null = null;
   private assistantMessageSeq = 0;
+  private lastEmittedText = "";
   private emittedAnyAssistantText = false;
   private readonly toolCalls = new Map<string, ToolCall>();
   private readonly canceledTools = new Set<string>();
   private flushTimer: NodeJS.Timeout | null = null;
+  private turnAbort?: AbortController;
   private lastEmittedVersion = 0;
   private lastEmittedBytes = 0;
   private lastEmitAt = 0;
@@ -206,16 +208,20 @@ export class Session {
     // Lock synchronously before awaiting disk checks so back-to-back prompts cannot race.
     this.turnInFlight = true;
     this.interrupted = false;
+    this.turnAbort = new AbortController();
 
     try {
       if (this.limits.minFreeDiskBytes > 0) {
-        await requireFreeDisk(this.config.cwd, this.limits.minFreeDiskBytes);
+        await requireFreeDisk(this.config.cwd, this.limits.minFreeDiskBytes, {
+          signal: this.turnAbort.signal,
+        });
         if (this.closed) throw new DoubaoError("Session is closed");
       }
 
       const turnId = randomUUID();
       this.turnId = turnId;
       this.assistantMessageSeq = 0;
+      this.lastEmittedText = "";
       this.emittedAnyAssistantText = false;
       this.lastEmittedVersion = 0;
       this.lastEmittedBytes = 0;
@@ -463,12 +469,14 @@ export class Session {
       this.stopActiveProcess = undefined;
       this.turn = null;
       this.turnInFlight = false;
+      this.turnAbort = undefined;
     }
   }
 
   public async interrupt(): Promise<void> {
     if (!this.turnInFlight && !this.activeProcess) return;
     this.interrupted = true;
+    this.turnAbort?.abort(new DoubaoError("Turn canceled before start", "DOUBAO_REQUEST_CANCELLED"));
     await this.stopActiveProcess?.();
   }
 
@@ -505,6 +513,7 @@ export class Session {
           this.flushText(true);
           resetMessageBuffer(state, null);
           this.assistantMessageSeq += 1;
+          this.lastEmittedText = "";
           this.lastEmittedBytes = 0;
           this.lastEmitAt = 0;
         }
@@ -623,8 +632,14 @@ export class Session {
       if (idle < TEXT_FLUSH_MAX_IDLE_MS) return;
     }
 
+    if (this.lastEmittedText && !state.text.startsWith(this.lastEmittedText)) {
+      // Paseo applies these items as deltas. A replacement that is not an extension
+      // must start a new item or the UI will append the whole replacement to the old text.
+      this.assistantMessageSeq += 1;
+    }
     this.lastEmittedVersion = state.version;
     this.lastEmittedBytes = state.byteLength;
+    this.lastEmittedText = state.text;
     this.lastEmitAt = Date.now();
     this.emittedAnyAssistantText = true;
     this.emit({

@@ -26,7 +26,7 @@ export interface Limits {
 }
 
 export const DEFAULT_LIMITS: Limits = {
-  maxConcurrentTurns: 2,
+  maxConcurrentTurns: 4,
   maxTurnMs: 30 * 60_000,
   // Must exceed Doubao CLI's own 300 s sandbox tool wait timeout so long tools
   // return control to the model instead of racing our stall watchdog.
@@ -39,6 +39,12 @@ export const DEFAULT_LIMITS: Limits = {
 };
 
 export const MAX_TIMEOUT_MS = 2_147_483_647;
+const DEFAULT_DISK_PROBE_TIMEOUT_MS = 5000;
+
+export interface DiskProbeOptions {
+  signal?: AbortSignal;
+  timeoutMs?: number;
+}
 
 const ENV_KEYS: ReadonlyArray<readonly [keyof Limits, string]> = [
   ["maxConcurrentTurns", "DOUBAO_PASEO_MAX_TURNS"],
@@ -88,18 +94,33 @@ function sanitize(value: number, fallback: number): number {
 }
 
 /** Free bytes on the filesystem that holds `path`; unknown filesystems do not block turns. */
-export async function freeDiskBytes(path: string): Promise<number> {
+export async function freeDiskBytes(
+  path: string,
+  options: DiskProbeOptions = {},
+): Promise<number> {
+  options.signal?.throwIfAborted();
   try {
-    const stats = await statfs(path);
+    const stats = await boundedStatfs(path, options);
     return Number(stats.bavail) * Number(stats.bsize);
-  } catch {
+  } catch (error) {
+    options.signal?.throwIfAborted();
+    if (error instanceof DiskProbeTimeout) {
+      console.warn(
+        `[doubao-provider] filesystem probe in ${path} exceeded ${error.timeoutMs} ms; continuing without a disk guard`,
+      );
+    }
     return Number.POSITIVE_INFINITY;
   }
 }
 
-export async function requireFreeDisk(cwd: string, minFreeBytes: number): Promise<void> {
+export async function requireFreeDisk(
+  cwd: string,
+  minFreeBytes: number,
+  options: DiskProbeOptions = {},
+): Promise<void> {
+  options.signal?.throwIfAborted();
   if (minFreeBytes <= 0) return;
-  const freeBytes = await freeDiskBytes(cwd);
+  const freeBytes = await freeDiskBytes(cwd, options);
   if (freeBytes >= minFreeBytes) return;
   const freeMb = Math.floor(freeBytes / 1024 / 1024);
   const requiredMb = Math.ceil(minFreeBytes / 1024 / 1024);
@@ -108,6 +129,42 @@ export async function requireFreeDisk(cwd: string, minFreeBytes: number): Promis
     `Only ${freeMb} MB free in ${cwd}; at least ${requiredMb} MB is required`,
     "DISK_LOW",
   );
+}
+
+class DiskProbeTimeout extends Error {
+  constructor(readonly timeoutMs: number) {
+    super(`Filesystem probe timed out after ${timeoutMs} ms`);
+    this.name = "DiskProbeTimeout";
+  }
+}
+
+async function boundedStatfs(
+  path: string,
+  options: DiskProbeOptions,
+): Promise<Awaited<ReturnType<typeof statfs>>> {
+  const requestedTimeout = options.timeoutMs ?? DEFAULT_DISK_PROBE_TIMEOUT_MS;
+  const timeoutMs = Number.isFinite(requestedTimeout) && requestedTimeout > 0
+    ? Math.floor(requestedTimeout)
+    : DEFAULT_DISK_PROBE_TIMEOUT_MS;
+  const signal = options.signal;
+  signal?.throwIfAborted();
+
+  return new Promise((resolve, reject) => {
+    const cleanup = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", abort);
+    };
+    const timer = setTimeout(() => {
+      cleanup();
+      reject(new DiskProbeTimeout(timeoutMs));
+    }, timeoutMs);
+    const abort = () => {
+      cleanup();
+      reject(signal?.reason ?? new DOMException("Operation aborted", "AbortError"));
+    };
+    signal?.addEventListener("abort", abort, { once: true });
+    void statfs(path).then(resolve, reject).finally(cleanup);
+  });
 }
 
 let activeTurns = 0;

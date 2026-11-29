@@ -47,6 +47,12 @@ test("parseSessionList returns an empty list for a malformed payload", () => {
 
 test("readPersistedSessionId reads the stored native id", () => {
   assert.equal(readPersistedSessionId({ data: { doubaoSessionId: "123" } }), "123");
+  assert.equal(readPersistedSessionId({ data: { sessionId: "acp-456" } }), "acp-456");
+  assert.equal(readPersistedSessionId({
+    data: { sessionId: "acp-current", doubaoSessionId: "stream-old" },
+  }), "acp-current");
+  assert.equal(readPersistedSessionId({ data: { sessionId: " ", doubaoSessionId: "stream-fallback" } }),
+    "stream-fallback");
   assert.equal(readPersistedSessionId({ data: {} }), null);
   assert.equal(readPersistedSessionId(undefined), null);
   assert.equal(readPersistedSessionId({ data: { doubaoSessionId: 7 } }), null);

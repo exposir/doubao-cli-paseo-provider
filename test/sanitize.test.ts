@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { StringDecoder } from "node:string_decoder";
 import { test } from "node:test";
 import { InteractionAskSanitizer, sanitizeAssistantText } from "../server/sanitize.js";
 
@@ -57,4 +58,90 @@ test("InteractionAskSanitizer supports multiple questions and string options", (
     sanitizeAssistantText(multi),
     "**Step 1**\n\n- **Fast**\n- **Safe**\n\n**Step 2**\n\n- **Yes**",
   );
+});
+
+test("sanitizeAssistantText ignores closing-tag literals inside JSON strings", () => {
+  const raw = `<interaction_ask>{"questions":[{"display_message":"标签字面量","options":[{"label":"包含 </interaction_ask> 的选项","description":"合法字符串"}]}]}</interaction_ask>`;
+  assert.equal(
+    sanitizeAssistantText(raw),
+    "**标签字面量**\n\n- **包含 </interaction_ask> 的选项** — 合法字符串",
+  );
+});
+
+test("InteractionAskSanitizer preserves inline spans, fences, and indented code blocks", {
+  concurrency: false,
+}, () => {
+  const tag = `"${SAMPLE_TAG}"`;
+  const raw = [
+    `单反引号 \`before ${tag}\` 结束`,
+    `多反引号 \`\`before ${tag} after\`\` 结束`,
+    "```xml",
+    SAMPLE_TAG,
+    "```",
+    `    ${tag}`,
+  ].join("\r\n");
+  assert.equal(sanitizeAssistantText(raw), raw);
+});
+
+test("InteractionAskSanitizer separates rendered questions from immediate trailing text", () => {
+  const raw = `${SAMPLE_TAG}后续`;
+  const expected = `${EXPECTED_RENDER}\n\n后续`;
+  assert.equal(sanitizeAssistantText(raw), expected);
+
+  const sanitizer = new InteractionAskSanitizer();
+  let accumulated = "";
+  for (const ch of raw) {
+    const next = accumulated + sanitizer.push(ch);
+    assert.ok(next.startsWith(accumulated));
+    accumulated = next;
+  }
+  accumulated += sanitizer.finish();
+  assert.equal(accumulated, expected);
+});
+
+test("InteractionAskSanitizer stays monotonic across 128 deterministic UTF-8 byte split runs", () => {
+  const literalStringTag = '{"questions":[{"display_message":"literal close","options":[{"label":"contains </interaction_ask>","description":"ok"}]}]}';
+  const raw = [
+    "开头🙂 with multibyte text",
+    "`inline " + SAMPLE_TAG + "`",
+    "```xml",
+    SAMPLE_TAG,
+    "```",
+    "    " + SAMPLE_TAG,
+    `<interaction_ask>${literalStringTag}</interaction_ask>后续`,
+  ].join("\r\n");
+  const expected = sanitizeAssistantText(raw);
+  const bytes = Buffer.from(raw);
+  let seed = 0x5eed1234;
+  const nextRandom = () => {
+    seed ^= seed << 13;
+    seed ^= seed >>> 17;
+    seed ^= seed << 5;
+    return seed >>> 0;
+  };
+
+  for (let group = 0; group < 128; group += 1) {
+    let offset = 0;
+    let accumulated = "";
+    const decoder = new StringDecoder("utf8");
+    const sanitizer = new InteractionAskSanitizer();
+    while (offset < bytes.length) {
+      const width = group < 4 ? 1 : 1 + nextRandom() % 17;
+      const chunk = decoder.write(bytes.subarray(offset, Math.min(bytes.length, offset + width)));
+      offset += width;
+      if (!chunk) continue;
+      const next = accumulated + sanitizer.push(chunk);
+      assert.ok(next.startsWith(accumulated), `split ${group} broke the monotonic prefix invariant`);
+      accumulated = next;
+    }
+    const tail = decoder.end();
+    if (tail) {
+      const next = accumulated + sanitizer.push(tail);
+      assert.ok(next.startsWith(accumulated));
+      accumulated = next;
+    }
+    accumulated += sanitizer.finish();
+    assert.equal(accumulated, expected, `split ${group} diverged from the one-shot result`);
+    assert.equal(accumulated.includes("\uFFFD"), false, `split ${group} produced broken UTF-8`);
+  }
 });

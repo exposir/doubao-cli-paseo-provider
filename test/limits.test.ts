@@ -1,11 +1,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import fsPromises from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   BoundedText,
   DEFAULT_LIMITS,
   freeDiskBytes,
+  requireFreeDisk,
   resolveLimits,
   truncateUtf8,
 } from "../server/limits.js";
@@ -14,6 +17,7 @@ test("resolveLimits merges overrides over the defaults", () => {
   const limits = resolveLimits({ maxConcurrentTurns: 1, maxTurnMs: 0 });
   assert.equal(limits.maxConcurrentTurns, 1);
   assert.equal(limits.maxTurnMs, 0);
+  assert.equal(DEFAULT_LIMITS.maxConcurrentTurns, 4);
   assert.equal(limits.maxStderrBytes, DEFAULT_LIMITS.maxStderrBytes);
   // Keep outer stall watchdog strictly above Doubao CLI's 300 s tool wait timeout.
   assert.ok(DEFAULT_LIMITS.stallTimeoutMs > 5 * 60_000);
@@ -129,6 +133,48 @@ test("invalid environment values are ignored", () => {
 test("freeDiskBytes reports a real filesystem and tolerates a missing path", async () => {
   assert.ok((await freeDiskBytes(tmpdir())) > 0);
   assert.equal(await freeDiskBytes(join(tmpdir(), "definitely-missing-xyz")), Number.POSITIVE_INFINITY);
+});
+
+test("requireFreeDisk degrades on a bounded probe and obeys AbortSignal", async (t) => {
+  const originalStatfs = fsPromises.statfs;
+  const warn = t.mock.method(console, "warn", () => {});
+  fsPromises.statfs = (() => new Promise(() => {})) as typeof fsPromises.statfs;
+  syncBuiltinESMExports();
+  try {
+    await requireFreeDisk(tmpdir(), 1, { timeoutMs: 12 });
+    assert.ok(warn.mock.calls.some(({ arguments: args }) =>
+      String(args[0]).includes("exceeded 12 ms")));
+
+    const controller = new AbortController();
+    const reason = new Error("cancel disk probe");
+    const pending = requireFreeDisk(tmpdir(), 1, {
+      signal: controller.signal,
+      timeoutMs: 10_000,
+    });
+    controller.abort(reason);
+    await assert.rejects(pending, reason);
+  } finally {
+    fsPromises.statfs = originalStatfs;
+    syncBuiltinESMExports();
+  }
+});
+
+test("requireFreeDisk still rejects a known low-disk filesystem immediately", async () => {
+  const originalStatfs = fsPromises.statfs;
+  fsPromises.statfs = (async () => ({
+    bavail: 0,
+    bsize: 4096,
+  })) as unknown as typeof fsPromises.statfs;
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(
+      requireFreeDisk(tmpdir(), 1),
+      (error: unknown) => error instanceof Error && "code" in error && error.code === "DISK_LOW",
+    );
+  } finally {
+    fsPromises.statfs = originalStatfs;
+    syncBuiltinESMExports();
+  }
 });
 
 function restore(key: string, value: string | undefined): void {

@@ -61,7 +61,12 @@ export function readPersistedSessionId(
   persistence: { data: unknown } | undefined,
 ): string | null {
   const data = asRecord(persistence?.data);
-  return data && typeof data.doubaoSessionId === "string" ? data.doubaoSessionId : null;
+  if (!data) return null;
+  for (const key of ["sessionId", "doubaoSessionId"] as const) {
+    const value = data[key];
+    if (typeof value === "string" && value.trim()) return value.trim();
+  }
+  return null;
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {

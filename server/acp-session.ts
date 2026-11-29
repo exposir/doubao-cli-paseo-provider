@@ -49,6 +49,7 @@ import { AcpTimeline } from "./acp-timeline.js";
 import { DoubaoError, errorPayload } from "./errors.js";
 import { MAX_TIMEOUT_MS, requireFreeDisk, type Limits } from "./limits.js";
 import { validatePromptText } from "./prompt.js";
+import { readPersistedSessionId } from "./sessions.js";
 
 const CANCEL_GRACE_MS = 5000;
 const CANCELLED = { outcome: { outcome: "cancelled" } };
@@ -137,7 +138,7 @@ export class AcpSession {
     this.config = options.config;
     this.wireCwd = resolve(this.config.cwd);
     this.limits = options.limits;
-    this.sessionId = field(asRecord(options.persistence?.data), "sessionId") || null;
+    this.sessionId = readPersistedSessionId(options.persistence);
     this.bound = this.sessionId !== null;
     this.systemPrompt = this.config.systemPrompt?.trim() || undefined;
     this.systemPromptPending = !this.bound && Boolean(this.systemPrompt);
@@ -280,7 +281,9 @@ export class AcpSession {
       if (turn.stop) throw turn.stop.error ?? new DoubaoError("Turn canceled before start", "DOUBAO_REQUEST_CANCELLED");
     };
     try {
-      await requireFreeDisk(this.config.cwd, this.limits.minFreeDiskBytes);
+      await requireFreeDisk(this.config.cwd, this.limits.minFreeDiskBytes, {
+        signal: turn.startup.signal,
+      });
       checkAdmission();
       if (this.limits.maxTurnMs > 0) {
         turn.deadline = setTimeout(() => this.stopTurn(turn, new DoubaoError(
@@ -663,7 +666,7 @@ export class AcpSession {
         const sessionId = this.sessionId;
         try {
           this.loadPhase = history;
-          if (history === "replay") this.replay = this.createTimeline(`replay:${sessionId}`);
+          if (history === "replay") this.replay = this.createTimeline(`replay:${sessionId}`, true);
           const loadOptions = {
             ...options,
             hardTimeoutMs: Math.min(MAX_TIMEOUT_MS, Math.max(this.options.startupTimeoutMs * 3, 90_000)),
@@ -875,8 +878,17 @@ export class AcpSession {
     this.loadPhase = undefined;
   }
 
-  private createTimeline(id: string): AcpTimeline {
-    return new AcpTimeline(id, this.limits.maxAssistantBytes, this.limits.maxPromptBytes, (item) => this.emitItem(item));
+  private createTimeline(id: string, replay = false): AcpTimeline {
+    const replayUserPrefix = replay && this.systemPrompt
+      ? `[System instructions]\n${this.systemPrompt}\n\n[User message]\n`
+      : undefined;
+    return new AcpTimeline(
+      id,
+      this.limits.maxAssistantBytes,
+      this.limits.maxPromptBytes,
+      (item) => this.emitItem(item),
+      { replayUserPrefix },
+    );
   }
 
   private emitItem(item: Extract<ProviderEvent, { type: "timeline.item" }>["item"]): void {

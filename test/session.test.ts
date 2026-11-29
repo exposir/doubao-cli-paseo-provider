@@ -2,6 +2,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { setTimeout as delay } from "node:timers/promises";
 import { mkdtempSync, readFileSync, writeFileSync, chmodSync, existsSync, rmSync } from "node:fs";
+import fsPromises from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type {
@@ -122,6 +124,18 @@ function assistantText(events: ProviderEvent[]): string {
     .join("");
 }
 
+function projectPaseoCollapsedAssistant(events: ProviderEvent[]): string {
+  const projected = new Map<string, string>();
+  let latest = "";
+  for (const item of assistantMessages(events)) {
+    const previous = projected.get(item.id) ?? "";
+    const delta = item.text.startsWith(previous) ? item.text.slice(previous.length) : item.text;
+    latest = previous + delta;
+    projected.set(item.id, latest);
+  }
+  return latest;
+}
+
 test("launcher exit bounds pipe draining and releases the shared turn slot", {
   skip: process.platform === "win32",
 }, async (t) => {
@@ -186,6 +200,21 @@ test("the second turn is spawned with --resume and the native session id", async
   assert.equal(calls.length, 2);
   assert.doesNotMatch(calls[0], /--resume/);
   assert.match(calls[1], /--resume sess-1/);
+});
+
+test("stream-json resumes an ACP persistence key without creating a new cloud session", async () => {
+  const cli = fakeCli(`printf '%s\\n' '{"type":"result","is_error":false,"result":"continued"}'`);
+  const events: ProviderEvent[] = [];
+  const session = createSession(cli, cli.dir, events, {
+    persistence: { version: 1, data: { sessionId: "acp-cross-transport" } },
+  });
+
+  await session.prompt(prompt());
+
+  const call = readFileSync(join(cli.dir, "args.log"), "utf8").trim();
+  assert.match(call, /--resume acp-cross-transport/);
+  assert.deepEqual(session.getPersistence()?.data, { doubaoSessionId: "acp-cross-transport" });
+  assert.equal(assistantText(events), "continued");
 });
 
 test("a non-zero exit reports stderr and preserves native persistence", async () => {
@@ -307,6 +336,27 @@ test("a shorter authoritative replacement after streamed deltas is still emitted
   const messages = assistantMessages(events);
   assert.ok(messages.length >= 2, "expected initial delta flush and shorter final replacement");
   assert.equal(messages.at(-1)?.text, "short final");
+});
+
+test("a non-prefix assistant revision starts a new Paseo item instead of appending abcXYZ", async () => {
+  const cli = fakeCli(
+    [
+      `printf '%s\\n' '{"type":"system","session_id":"sess-1"}'`,
+      `printf '%s\\n' '{"type":"stream_event","message_id":"same-message","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"abc"}}}'`,
+      `sleep 0.15`,
+      `printf '%s\\n' '{"type":"assistant","message":{"id":"same-message","content":[{"type":"text","text":"XYZ"}]}}'`,
+      `printf '%s\\n' '{"type":"result","subtype":"success","is_error":false,"message_id":"same-message","result":{"type":"text","content":"XYZ"}}'`,
+    ].join("\n"),
+  );
+  const events: ProviderEvent[] = [];
+  const session = createSession(cli, cli.dir, events);
+
+  await session.prompt(prompt());
+
+  const messages = assistantMessages(events);
+  assert.deepEqual(messages.map(({ text }) => text), ["abc", "XYZ"]);
+  assert.notEqual(messages[0]?.id, messages[1]?.id);
+  assert.equal(projectPaseoCollapsedAssistant(events), "XYZ");
 });
 
 test("multi-message turns with tool calls emit distinct assistant items in order", async () => {
@@ -905,6 +955,29 @@ test("a turn is refused when free disk is below the floor", async () => {
   await assert.rejects(session.prompt(prompt()), /MB is required/);
   assert.equal(existsSync(join(cli.dir, "args.log")), false);
   assert.ok(!events.some((event) => event.type === "session.turn"));
+});
+
+test("stream-json interrupt aborts a stalled free-disk probe without spawning the CLI", async () => {
+  const originalStatfs = fsPromises.statfs;
+  fsPromises.statfs = (() => new Promise(() => {})) as typeof fsPromises.statfs;
+  syncBuiltinESMExports();
+  try {
+    const cli = fakeCli(HAPPY);
+    const events: ProviderEvent[] = [];
+    const session = createSession(cli, cli.dir, events, {
+      limits: { minFreeDiskBytes: 1 },
+    });
+    const turn = session.prompt(prompt());
+    await delay(10);
+    await session.interrupt();
+    await assert.rejects(turn, (error: unknown) =>
+      error instanceof Error && "code" in error && error.code === "DOUBAO_REQUEST_CANCELLED");
+    assert.equal(existsSync(join(cli.dir, "args.log")), false);
+    assert.equal(events.some((event) => event.type === "session.turn"), false);
+  } finally {
+    fsPromises.statfs = originalStatfs;
+    syncBuiltinESMExports();
+  }
 });
 
 test("a burst of deltas is coalesced into a few timeline updates", async () => {
