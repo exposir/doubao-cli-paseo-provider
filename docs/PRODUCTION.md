@@ -138,7 +138,7 @@ Failure codes surfaced to Paseo:
 
 ```bash
 npm run typecheck       # default SDK 0.17.6
-npm test                # 251 unit tests, including 69 ACP tests
+npm test                # 252 unit tests, including 70 ACP tests
 npm run test:live       # + 5 live tests
 npm run e2e             # throwaway daemon, 2 turns
 npm run e2e:draw        # 3-turn drawing flow

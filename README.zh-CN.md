@@ -213,9 +213,9 @@ npm run scenarios # 日常任务、图片、长任务、并发上限
 
 ## 兼容性与状态
 
-- Paseo 插件 SDK：已对 **0.17.6**（251/251 单测）和 **0.15.0**（250/250 单测，1 条 `request.cancel` 用例按 SDK 能力门控跳过）完成类型检查与全量单测；daemon E2E 已在 **0.17.4** 和 **0.17.6**（`stream-json` 与 `acp` 双传输）验证通过。
-- 豆包 CLI：**2.38.4**（Linux 实网云端全链路验证）。
-- 测试与覆盖率：**251 个单测**（含 **69 个 ACP 用例**）+ **5 个真实 CLI 用例**，`DOUBAO_LIVE=1` 下 **256/256 全部通过**（0 失败 0 跳过）；服务端 V8 覆盖率（`dist/server/*.js`）：**行 96.98% / 分支 87.49% / 函数 96.46%**。
+- Paseo 插件 SDK：已对 **0.17.6**（252/252 单测）和 **0.15.0**（251/251 单测，1 条 `request.cancel` 用例按 SDK 能力门控跳过）完成类型检查与全量单测；daemon E2E 与实机 ACP 已在 **0.17.4**、**0.17.6** 与 **0.18.1** 验证通过（含按 `mcpCapabilities` 过滤 Paseo 0.18.1 自动注入的 HTTP/SSE MCP）。
+- 豆包 CLI：**2.38.4**（Linux 与 macOS 实网全链路验证）。
+- 测试与覆盖率：**252 个单测**（含 **70 个 ACP 用例**）+ **5 个真实 CLI 用例**，`DOUBAO_LIVE=1` 下 **257/257 全部通过**（0 失败 0 跳过）；服务端 V8 覆盖率（`dist/server/*.js`）：**行 96.90% / 分支 87.43% / 函数 96.46%**。
 - 实网 ACP 深度验证（豆包 2.38.4 + Paseo 0.17.6）：双传输 daemon E2E、多轮联网搜新闻 + 15 次连续 `Bash` 审批（`paseo permit`）、真实 `elicitation/create` 单选表单回环、真实 64×64 PNG 颜色视觉识别（`prompt.image` 及临时文件/目录清理验证）、工作区 `resource_link` + `fs/read_text_file`、`command`/`skill` 分类、`systemPrompt` 注入、`installation.inspect` 版本探测、空闲回收后 `session/load` 透明热重载，以及实网 `session/cancel` 中断且零孤儿进程。
 - 场景（`stream-json`）：**8/8** 通过——快问快答、新闻搜索、写文件、读代码、多轮回忆、图片、长任务 + 并发探针。
 - Soak（`stream-json`）：**20 轮**，daemon RSS 平稳（峰值 166 MB，增长 0 MB），零残留进程，重启后仍能续聊。

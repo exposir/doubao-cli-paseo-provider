@@ -243,9 +243,9 @@ See [docs/TESTING.md](docs/TESTING.md) for the full matrix and environment varia
 
 ## Compatibility and status
 
-- Paseo plugin SDK: verified (`typecheck + test`) against **0.17.6** (251/251 unit tests) and **0.15.0** (250/250 unit tests; 1 `request.cancel` test skipped because 0.15.0 does not advertise that capability); daemon E2E verified on **0.17.4** and **0.17.6** (both `stream-json` and `acp`).
-- Doubao CLI: **2.38.4** (live cloud verified on Linux).
-- Tests & coverage: **251 unit tests** (including **69 ACP tests**) + **5 live CLI tests** — **256/256 passing** with `DOUBAO_LIVE=1` (0 failed, 0 skipped). Server V8 coverage (`dist/server/*.js`): **96.98% lines / 87.49% branches / 96.46% functions**.
+- Paseo plugin SDK: verified (`typecheck + test`) against **0.17.6** (252/252 unit tests) and **0.15.0** (251/251 unit tests; 1 `request.cancel` test skipped because 0.15.0 does not advertise that capability); daemon E2E / live ACP verified on **0.17.4**, **0.17.6**, and **0.18.1** (including negotiated `mcpCapabilities` filtering for Paseo 0.18.1's injected HTTP/SSE MCP).
+- Doubao CLI: **2.38.4** (live cloud verified on Linux and macOS).
+- Tests & coverage: **252 unit tests** (including **70 ACP tests**) + **5 live CLI tests** — **257/257 passing** with `DOUBAO_LIVE=1` (0 failed, 0 skipped). Server V8 coverage (`dist/server/*.js`): **96.90% lines / 87.43% branches / 96.46% functions**.
 - Live ACP verification (Doubao 2.38.4 + Paseo 0.17.6): dual-transport daemon E2E, multi-step web search + 15 consecutive interactive `Bash` approvals via `paseo permit`, real `elicitation/create` single-select question round-trip, real 64×64 PNG color vision via `prompt.image` (with temp file/dir cleanup verified), workspace `resource_link` + `fs/read_text_file`, `command`/`skill` classification, `systemPrompt` injection, `installation.inspect` version probing, idle eviction + transparent `session/load` hot reload, and live `session/cancel` interrupt with zero orphan processes.
 - Scenarios (`stream-json`): **8/8** — quick answer, news search, file write, code reading, multi-turn, image, long task with a concurrency probe.
 - Soak (`stream-json`): **20 turns**, daemon RSS flat (166 MB peak, 0 MB growth), zero leaked processes, resume after restart.

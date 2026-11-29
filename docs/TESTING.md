@@ -12,7 +12,7 @@ Four layers, cheapest first. Each layer is independently runnable.
 ## Unit
 
 `npm test` compiles with `tsc` and runs `node --test` over `dist/test/`. It runs
-251 unit tests, including 69 ACP tests, and skips five live tests by default.
+252 unit tests, including 70 ACP tests, and skips five live tests by default.
 The same suite runs with the Paseo 0.15.0 and 0.17.6 plugin SDKs. ACP launch wrapping
 and request cancellation are exercised when the SDK advertises those capabilities.
 
