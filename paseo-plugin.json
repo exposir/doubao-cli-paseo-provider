@@ -2,6 +2,12 @@
   "id": "doubao-cli-paseo",
   "name": "Doubao CLI",
   "description": "Doubao coding agent provider for Paseo, built on the official doubao CLI",
+  "translations": {
+    "zh-CN": {
+      "name": "豆包 CLI",
+      "description": "基于官方 doubao CLI 的 Paseo 豆包编程代理插件"
+    }
+  },
   "icon": "icon.png",
   "requirements": {
     "paseo": ">=0.15.0"

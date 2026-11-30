@@ -9,6 +9,8 @@
   },
   "files": [
     "paseo-plugin.json",
+    "OVERVIEW.md",
+    "OVERVIEW.*.md",
     "icon.png",
     "icon.svg",
     "index.server.ts",

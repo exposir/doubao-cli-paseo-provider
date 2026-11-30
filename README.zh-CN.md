@@ -11,6 +11,10 @@
   <p><a href="README.md">English</a> · <a href="docs/PRODUCTION.md">生产说明</a> · <a href="docs/TESTING.md">测试文档</a></p>
 </div>
 
+<p align="center">
+  <img src="docs/assets/demo.gif" width="840" alt="在 Paseo 中以 ACP 模式运行豆包 CLI：流式定位问题、交互式 Edit Diff 与 Bash 审批及验证结果">
+</p>
+
 ---
 
 ## 为什么做这个

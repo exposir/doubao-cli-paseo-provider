@@ -11,6 +11,10 @@
   <p><a href="README.zh-CN.md">简体中文</a> · <a href="docs/PRODUCTION.md">Production notes</a> · <a href="docs/TESTING.md">Testing</a></p>
 </div>
 
+<p align="center">
+  <img src="docs/assets/demo.gif" width="840" alt="Doubao CLI running inside Paseo in ACP mode: streaming diagnosis, interactive Edit diff and Bash approvals, and verified fix">
+</p>
+
 ---
 
 ## Why this exists
