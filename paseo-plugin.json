@@ -9,6 +9,10 @@
     }
   },
   "icon": "icon.png",
+  "media": [
+    "docs/assets/acp-approval.png",
+    "docs/assets/demo.gif"
+  ],
   "requirements": {
     "paseo": ">=0.15.0"
   }

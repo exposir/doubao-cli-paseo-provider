@@ -1,8 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 — 2026-11-30
 
 ### Added
+
+- Published to the official [Paseo Plugin Registry](https://paseo.sh/plugins/exposir/doubao-cli) (`exposir/doubao-cli`) with `OVERVIEW.md`, `OVERVIEW.zh-CN.md`, `zh-CN` manifest translations, manifest `media` declarations, and live ACP demo assets (`docs/assets/demo.gif`, `docs/assets/acp-approval.png`).
 
 - Self-owned Doubao-native ACP v1 driver (`DOUBAO_PASEO_TRANSPORT=acp` or
   `createDoubaoProvider({ transport: "acp" })`), zero extra runtime dependencies, compatible
@@ -60,8 +62,17 @@
   and favors recent text under its total cap. It strips the exact internal system prompt wrapper
   from replayed user text. `stream-json` now enforces one reply budget across tool boundaries
   and visible revisions.
-- ACP multi-select questions preserve commas inside known option labels and reject unknown
-  selections for questions that disallow free text.
+- ACP multi-select questions preserve commas inside known option labels, reject unknown
+  selections for questions that disallow free text, and accept custom-only `allowOther`
+  answers without canceling the prompt.
+- Switching back from ACP to `stream-json` normalizes saved ACP permission modes
+  (`bypass_permissions` → `always_allow`; `default`/`plan` omitted) so the CLI never rejects
+  an unsupported `--permission-mode`.
+- `stream-json` now transitions unfinished `running` tool cards to `failed`/`canceled` at turn
+  end, flushes buffered `<interaction_ask>` sanitizer state before tool boundaries, and caps the
+  in-memory model catalogue cache at 64 entries with stale-entry pruning.
+- ACP `history: "replay"` coalesces repeated `tool_call_update` snapshots by item ID and counts
+  non-text items toward `maxReplayBytes` so tool-heavy histories stay memory-bounded.
 - Disk probes in either transport can be canceled. A five-second timeout logs a warning
   and lets the turn proceed. A confirmed low-disk result still raises `DISK_LOW`.
 - Both transports read either native session-ID field so an existing conversation can resume
