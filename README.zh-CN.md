@@ -1,19 +1,61 @@
 <div align="center">
   <img src="icon.png" width="112" alt="Doubao CLI provider for Paseo">
-  <h1>doubao-cli-paseo-provider</h1>
-  <p><strong>在 Paseo 里使用豆包 CLI</strong>：流式输出、原生会话续聊、动态模型发现，以及可选自研 ACP v1 原生驱动。</p>
+  <h1>Doubao CLI for Paseo</h1>
+  <p><strong>把字节跳动官方 <code>doubao</code> CLI 接入 Paseo</strong>：流式输出、原生会话续聊、动态模型发现，以及零运行依赖的自研 ACP v1 驱动。</p>
   <p>
+    <a href="https://paseo.sh/plugins/exposir/doubao-cli"><img alt="Paseo 官方插件市场：已收录" src="https://img.shields.io/badge/Paseo_Registry-已收录-16a34a"></a>
     <a href="https://github.com/exposir/doubao-cli-paseo-provider/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/exposir/doubao-cli-paseo-provider/actions/workflows/ci.yml/badge.svg"></a>
-    <img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue.svg">
-    <img alt="Node 22+" src="https://img.shields.io/badge/node-%3E%3D22-5fa04e.svg">
     <img alt="Paseo 0.15+" src="https://img.shields.io/badge/paseo-%3E%3D0.15-6f42c1.svg">
+    <img alt="Node 22+" src="https://img.shields.io/badge/node-%3E%3D22-5fa04e.svg">
+    <img alt="零运行依赖" src="https://img.shields.io/badge/runtime_deps-0-0ea5e9.svg">
+    <img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue.svg">
   </p>
-  <p><a href="https://paseo.sh/plugins/exposir/doubao-cli">Paseo 官方插件市场</a> · <a href="README.md">English</a> · <a href="docs/PRODUCTION.md">生产说明</a> · <a href="docs/TESTING.md">测试文档</a></p>
+  <p>
+    <a href="https://paseo.sh/plugins/exposir/doubao-cli"><strong>Paseo 官方插件市场</strong></a> ·
+    <a href="https://github.com/getpaseo/paseo/discussions/11458">社区讨论</a> ·
+    <a href="README.md">English</a> ·
+    <a href="docs/PRODUCTION.md">生产说明</a> ·
+    <a href="docs/TESTING.md">测试文档</a> ·
+    <a href="CHANGELOG.md">更新日志</a>
+  </p>
 </div>
 
+> [!TIP]
+> **已通过审核并上架 [Paseo 官方插件市场](https://paseo.sh/plugins/exposir/doubao-cli)**（`exposir/doubao-cli`）。可直接在 Paseo 客户端的 **设置 → 插件** 中安装，或一行命令安装：`paseo plugin add exposir/doubao-cli`。
+
 <p align="center">
-  <img src="docs/assets/demo.gif" width="840" alt="在 Paseo 中以 ACP 模式运行豆包 CLI：流式定位问题、交互式 Edit Diff 与 Bash 审批及验证结果">
+  <img src="docs/assets/demo.gif" width="860" alt="在 Paseo 中以 ACP 模式运行豆包 CLI：流式定位问题、交互式 Edit Diff 与 Bash 审批及验证结果">
+  <br>
+  <sub><em>在 Paseo（ACP 模式）中运行 Doubao 2.1 Pro：流式定位 bug、弹出 Edit Diff 与 Bash 交互审批、执行并验证修复。</em></sub>
 </p>
+
+## 快速开始
+
+确保 Paseo daemon 主机上已安装并登录官方 `doubao` CLI（`doubao auth status` 返回 `0`），然后从 [Paseo 官方插件市场](https://paseo.sh/plugins/exposir/doubao-cli) 一行安装：
+
+```bash
+paseo plugin add exposir/doubao-cli
+paseo plugin ls
+paseo run --provider doubao "只回复：PONG"
+```
+
+需要交互式 Edit / Bash 工具审批、提问表单、视觉读图、斜杠命令、思考流和 `stdio` MCP 透传时，在 daemon 环境变量中开启内置 ACP 驱动：
+
+```bash
+export DOUBAO_PASEO_TRANSPORT=acp
+```
+
+<details>
+<summary>从源码安装（本地开发）</summary>
+
+```bash
+git clone https://github.com/exposir/doubao-cli-paseo-provider.git
+cd doubao-cli-paseo-provider
+npm install
+paseo plugin install .
+```
+
+</details>
 
 ---
 
@@ -80,30 +122,6 @@ doubao --resume <原生id> -p - --output-format stream-json \
 | Node | >= 22 |
 | 豆包 CLI | 已安装并登录（`doubao auth status` 退出码为 0） |
 
-## 安装
-
-从 [Paseo 官方插件市场](https://paseo.sh/plugins/exposir/doubao-cli) 一行安装：
-
-```bash
-paseo plugin add exposir/doubao-cli
-```
-
-本地开发安装：
-
-```bash
-git clone https://github.com/exposir/doubao-cli-paseo-provider.git
-cd doubao-cli-paseo-provider
-npm install
-paseo plugin install .
-```
-
-验证：
-
-```bash
-paseo plugin ls
-paseo run --provider doubao "只回复：PONG"
-```
-
 ## 使用
 
 ```bash
@@ -164,6 +182,12 @@ export DOUBAO_PASEO_MIN_FREE_DISK_MB=1024
 
 在 daemon 环境变量中设置 `DOUBAO_PASEO_TRANSPORT=acp`（或在嵌入时调用
 `createDoubaoProvider({ transport: "acp" })`），即可启用自研豆包原生 ACP v1 驱动。它零新增运行依赖，直接通过 JSON-RPC 2.0 对接 `doubao acp serve`（2.38.4），兼容 Paseo **0.15.0**、**0.17.6** 和 **0.18.1**。宿主提供 `session.launch_wrap` 时可包装会话启动命令。
+
+<p align="center">
+  <img src="docs/assets/acp-approval.png" width="760" alt="Paseo ACP 模式下的交互式 Edit Diff 审批界面">
+  <br>
+  <sub><em>ACP 模式下在 Paseo 中原生渲染的交互式 Edit Diff 审批卡片。</em></sub>
+</p>
 
 ```bash
 # 用 ACP 模式跑临时 daemon 端到端验证
@@ -252,7 +276,7 @@ npm run scenarios # 日常任务、图片、长任务、并发上限
 | **工具卡片与命令** | 已验证（ACP） | 支持 `shell`（泛化标题取命令首行、审批帧命令透传后续更新）、`read`、`write`（保留内容/diff）、`edit`、`search`（保留候选链接）、`fetch`（URL 准确归类）、`think`、`switch_mode`；支持 `plan` 更新、`command`/`skill` 分类与 `stdio` MCP 透传 |
 | **多模态与附件** | 已验证（ACP） | 通过 `prompt.image` 支持单图/多图真视觉识别（`0700`/`0600` 私有临时文件、写盘前准入校验、退出自动清理）；`resource_link` + `fs/read_text_file` 共享 64 KiB 累计预算；二进制附件安全降级；内置面向未来 CLI 版本的非文本 ACP 块降级渲染 |
 | **会话恢复与资源护栏** | 已验证（双传输） | ACP 与 `stream-json` 跨传输续聊（双向识别 `sessionId` / `doubaoSessionId`）；回放按条独立预算、优先保留近期内容并精准剥离 `[System instructions]`；回复与思考独立 4 MiB 预算、`stream-json` 跨工具整轮上限；全局默认 4 并发；可取消 5 秒磁盘探测；空闲回收 + 透明 `session/load`；POSIX 进程组零孤儿清理 |
-| **测试与覆盖率** | 已验证 | SDK `0.17.6`/`0.18.1` 通过 **311** 个单测，含 **91** 个 ACP 用例。`0.15.0` 跳过 `request.cancel`，通过 **310** 个。V8 覆盖率为 **97.20% 行 / 89.69% 分支 / 97.31% 函数**。此前 Linux（`swas`）真机套件 **309/309** 通过，Linux 和 macOS（`menglingyu`，Paseo `0.18.1`）均验证过 daemon 和 ACP，另有 `stream-json` 8/8 场景、20 轮长跑（RSS 峰值 166 MB、增长 0 MB）和中途取消验证。 |
+| **测试与覆盖率** | 已验证 | SDK `0.17.6`/`0.18.1` 通过 **317** 个单测，含 **92** 个 ACP 用例。此前 Linux（`swas`）真机套件 **309/309** 通过，Linux 和 macOS（`menglingyu`，Paseo `0.18.1`）均验证过 daemon 和 ACP，另有 `stream-json` 8/8 场景、20 轮长跑（RSS 峰值 166 MB、增长 0 MB）和中途取消验证。 |
 
 ### 豆包 CLI 2.38.4 上游边界（插件层无法绕过）
 

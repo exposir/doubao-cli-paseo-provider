@@ -1,19 +1,61 @@
 <div align="center">
   <img src="icon.png" width="112" alt="Doubao CLI provider for Paseo">
-  <h1>doubao-cli-paseo-provider</h1>
-  <p><strong>Use the Doubao CLI from Paseo</strong> — streaming turns, native session resume, dynamic model discovery, and an optional self-owned ACP v1 driver.</p>
+  <h1>Doubao CLI for Paseo</h1>
+  <p><strong>Bring ByteDance's official <code>doubao</code> coding agent into Paseo</strong> — streaming turns, native resume, dynamic model discovery, and a zero-dependency ACP v1 driver.</p>
   <p>
+    <a href="https://paseo.sh/plugins/exposir/doubao-cli"><img alt="Paseo Plugin Registry: Listed" src="https://img.shields.io/badge/Paseo_Registry-listed-16a34a"></a>
     <a href="https://github.com/exposir/doubao-cli-paseo-provider/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/exposir/doubao-cli-paseo-provider/actions/workflows/ci.yml/badge.svg"></a>
-    <img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue.svg">
-    <img alt="Node 22+" src="https://img.shields.io/badge/node-%3E%3D22-5fa04e.svg">
     <img alt="Paseo 0.15+" src="https://img.shields.io/badge/paseo-%3E%3D0.15-6f42c1.svg">
+    <img alt="Node 22+" src="https://img.shields.io/badge/node-%3E%3D22-5fa04e.svg">
+    <img alt="Zero Runtime Dependencies" src="https://img.shields.io/badge/runtime_deps-0-0ea5e9.svg">
+    <img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue.svg">
   </p>
-  <p><a href="https://paseo.sh/plugins/exposir/doubao-cli">Paseo Plugin Registry</a> · <a href="README.zh-CN.md">简体中文</a> · <a href="docs/PRODUCTION.md">Production notes</a> · <a href="docs/TESTING.md">Testing</a></p>
+  <p>
+    <a href="https://paseo.sh/plugins/exposir/doubao-cli"><strong>Paseo Plugin Registry</strong></a> ·
+    <a href="https://github.com/getpaseo/paseo/discussions/11458">Community Discussion</a> ·
+    <a href="README.zh-CN.md">简体中文</a> ·
+    <a href="docs/PRODUCTION.md">Production notes</a> ·
+    <a href="docs/TESTING.md">Testing</a> ·
+    <a href="CHANGELOG.md">Changelog</a>
+  </p>
 </div>
 
+> [!TIP]
+> **Listed in the official [Paseo Plugin Registry](https://paseo.sh/plugins/exposir/doubao-cli)** (`exposir/doubao-cli`). Install directly in Paseo (**Settings → Plugins**) or with one command: `paseo plugin add exposir/doubao-cli`.
+
 <p align="center">
-  <img src="docs/assets/demo.gif" width="840" alt="Doubao CLI running inside Paseo in ACP mode: streaming diagnosis, interactive Edit diff and Bash approvals, and verified fix">
+  <img src="docs/assets/demo.gif" width="860" alt="Doubao CLI running inside Paseo in ACP mode: streaming diagnosis, interactive Edit diff and Bash approvals, and verified fix">
+  <br>
+  <sub><em>Doubao 2.1 Pro running in Paseo (ACP mode): live bug diagnosis, interactive Edit diff &amp; Bash approvals, and verified output.</em></sub>
 </p>
+
+## Quick start
+
+Make sure the official `doubao` CLI is installed and signed in on your Paseo daemon host (`doubao auth status` exits `0`), then install from the [Paseo Plugin Registry](https://paseo.sh/plugins/exposir/doubao-cli):
+
+```bash
+paseo plugin add exposir/doubao-cli
+paseo plugin ls
+paseo run --provider doubao "Reply with exactly: PONG"
+```
+
+Want interactive Edit/Bash approval prompts, structured questions, image vision, slash commands, reasoning streams, and `stdio` MCP forwarding? Enable the built-in ACP driver in your daemon environment:
+
+```bash
+export DOUBAO_PASEO_TRANSPORT=acp
+```
+
+<details>
+<summary>Install from source (local development)</summary>
+
+```bash
+git clone https://github.com/exposir/doubao-cli-paseo-provider.git
+cd doubao-cli-paseo-provider
+npm install
+paseo plugin install .
+```
+
+</details>
 
 ---
 
@@ -81,30 +123,6 @@ doubao --resume <native-id> -p - --output-format stream-json \
 | Node | >= 22 |
 | Doubao CLI | installed and logged in (`doubao auth status` exits 0) |
 
-## Install
-
-Install from the [Paseo Plugin Registry](https://paseo.sh/plugins/exposir/doubao-cli):
-
-```bash
-paseo plugin add exposir/doubao-cli
-```
-
-Or install from a local clone for development:
-
-```bash
-git clone https://github.com/exposir/doubao-cli-paseo-provider.git
-cd doubao-cli-paseo-provider
-npm install
-paseo plugin install .
-```
-
-Verify:
-
-```bash
-paseo plugin ls
-paseo run --provider doubao "Reply with exactly: PONG"
-```
-
 ## Usage
 
 ```bash
@@ -170,6 +188,12 @@ Set `DOUBAO_PASEO_TRANSPORT=acp` in the daemon environment (or use
 Doubao-native ACP v1 driver. It speaks JSON-RPC 2.0 directly to `doubao acp serve` (2.38.4)
 with zero extra runtime dependencies and supports Paseo **0.15.0**, **0.17.6**, and **0.18.1**. Launch
 wrapping is available when the host offers `session.launch_wrap`.
+
+<p align="center">
+  <img src="docs/assets/acp-approval.png" width="760" alt="Interactive Edit diff approval prompt in Paseo ACP mode">
+  <br>
+  <sub><em>Interactive Edit diff approval surfaced natively in Paseo when running in ACP mode.</em></sub>
+</p>
 
 ```bash
 # run E2E against a throwaway daemon using ACP
@@ -288,7 +312,7 @@ This plugin is verified for daily Paseo use on Linux and macOS against **Doubao 
 | **Tool cards & commands** | Verified (ACP) | Typed `shell` (first-line command title & approval-frame command preservation), `read`, `write` (content/diff), `edit`, `search` (candidate links), `fetch` (URL classification), `think`, `switch_mode`; `plan` updates; `command` vs `skill` classification; `stdio` MCP forwarding |
 | **Multimodal & attachments** | Verified (ACP) | Single/multi-image vision via `prompt.image` (session-private `0700`/`0600` temp files, pre-write prompt admission check, guaranteed cleanup); `resource_link` + `fs/read_text_file` (64 KiB cumulative budget); binary fallback; forward-compatible non-text ACP chunk fallbacks |
 | **Sessions & resource guards** | Verified (both) | Cross-transport native session resume (`sessionId` ↔ `doubaoSessionId`); newest-first per-item replay budgeting + `[System instructions]` stripping; independent 4 MiB reply/reasoning budgets & whole-turn `stream-json` cap across tool calls; default 4 concurrent turns; cancellable 5 s disk probe; idle reclaim + transparent `session/load`; POSIX process-group cleanup with zero orphans |
-| **Tests and coverage** | Verified | **311** unit tests, including **91** ACP tests, pass on SDK `0.17.6`/`0.18.1` (**310** on `0.15.0`, which skips `request.cancel`). V8 coverage is **97.20% lines / 89.69% branches / 97.31% functions**. Prior live verification includes all **309/309** cases in the then-current suite on Linux (`swas`), daemon and ACP checks on Linux and macOS (`menglingyu`, Paseo `0.18.1`), 8/8 `stream-json` scenarios, a 20-turn soak (166 MB flat RSS), and a mid-turn interrupt. |
+| **Tests and coverage** | Verified | **317** unit tests, including **92** ACP tests, pass on SDK `0.17.6`/`0.18.1`. Prior live verification includes all **309/309** cases in the then-current suite on Linux (`swas`), daemon and ACP checks on Linux and macOS (`menglingyu`, Paseo `0.18.1`), 8/8 `stream-json` scenarios, a 20-turn soak (166 MB flat RSS), and a mid-turn interrupt. |
 
 ### Upstream Doubao CLI 2.38.4 boundaries (outside plugin control)
 
