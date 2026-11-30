@@ -8,7 +8,7 @@
     <img alt="Node 22+" src="https://img.shields.io/badge/node-%3E%3D22-5fa04e.svg">
     <img alt="Paseo 0.15+" src="https://img.shields.io/badge/paseo-%3E%3D0.15-6f42c1.svg">
   </p>
-  <p><a href="README.zh-CN.md">简体中文</a> · <a href="docs/PRODUCTION.md">Production notes</a> · <a href="docs/TESTING.md">Testing</a></p>
+  <p><a href="https://paseo.sh/plugins/exposir/doubao-cli">Paseo Plugin Registry</a> · <a href="README.zh-CN.md">简体中文</a> · <a href="docs/PRODUCTION.md">Production notes</a> · <a href="docs/TESTING.md">Testing</a></p>
 </div>
 
 <p align="center">
@@ -82,6 +82,14 @@ doubao --resume <native-id> -p - --output-format stream-json \
 | Doubao CLI | installed and logged in (`doubao auth status` exits 0) |
 
 ## Install
+
+Install from the [Paseo Plugin Registry](https://paseo.sh/plugins/exposir/doubao-cli):
+
+```bash
+paseo plugin add exposir/doubao-cli
+```
+
+Or install from a local clone for development:
 
 ```bash
 git clone https://github.com/exposir/doubao-cli-paseo-provider.git

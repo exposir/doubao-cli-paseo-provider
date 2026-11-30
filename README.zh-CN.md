@@ -8,7 +8,7 @@
     <img alt="Node 22+" src="https://img.shields.io/badge/node-%3E%3D22-5fa04e.svg">
     <img alt="Paseo 0.15+" src="https://img.shields.io/badge/paseo-%3E%3D0.15-6f42c1.svg">
   </p>
-  <p><a href="README.md">English</a> · <a href="docs/PRODUCTION.md">生产说明</a> · <a href="docs/TESTING.md">测试文档</a></p>
+  <p><a href="https://paseo.sh/plugins/exposir/doubao-cli">Paseo 官方插件市场</a> · <a href="README.md">English</a> · <a href="docs/PRODUCTION.md">生产说明</a> · <a href="docs/TESTING.md">测试文档</a></p>
 </div>
 
 <p align="center">
@@ -81,6 +81,14 @@ doubao --resume <原生id> -p - --output-format stream-json \
 | 豆包 CLI | 已安装并登录（`doubao auth status` 退出码为 0） |
 
 ## 安装
+
+从 [Paseo 官方插件市场](https://paseo.sh/plugins/exposir/doubao-cli) 一行安装：
+
+```bash
+paseo plugin add exposir/doubao-cli
+```
+
+本地开发安装：
 
 ```bash
 git clone https://github.com/exposir/doubao-cli-paseo-provider.git
