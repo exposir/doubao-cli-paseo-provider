@@ -8,6 +8,16 @@ export interface TurnArgsInput {
   mode?: string;
 }
 
+const STREAM_PERMISSION_MODES = new Set(["ask_risky", "ask_always", "always_allow"]);
+
+/** Map a saved mode (including ACP modes after switching transports) to a valid CLI `--permission-mode`. */
+export function normalizeStreamMode(mode?: string): string | undefined {
+  if (!mode) return undefined;
+  if (STREAM_PERMISSION_MODES.has(mode)) return mode;
+  if (mode === "bypass_permissions") return "always_allow";
+  return undefined;
+}
+
 /**
  * `doubao [--resume id] -p - --output-format stream-json [-C dir] [--model id] [--effort level] [--permission-mode mode]`
  *
@@ -23,7 +33,8 @@ export function buildTurnArgs(input: TurnArgsInput): string[] {
   if (input.cwd) args.push("-C", input.cwd);
   if (input.model) args.push("--model", input.model);
   if (input.thinkingOption) args.push("--effort", input.thinkingOption);
-  if (input.mode) args.push("--permission-mode", input.mode);
+  const mode = normalizeStreamMode(input.mode);
+  if (mode) args.push("--permission-mode", mode);
 
   return args;
 }

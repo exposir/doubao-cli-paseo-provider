@@ -276,29 +276,24 @@ export class AcpTimeline {
       this.emit(item);
       return;
     }
-    const textBytes = timelineTextBytes(item);
-    const textId = textBytes > 0 ? item.id : undefined;
-    const existing = textId ? this.replayBuffer.findIndex((entry) => entry.id === textId) : -1;
+    const itemBytes = timelineItemBytes(item);
+    const existing = this.replayBuffer.findIndex((entry) => entry.id === item.id);
     if (existing >= 0) {
-      this.replayTextBytes -= timelineTextBytes(this.replayBuffer[existing]);
+      this.replayTextBytes -= timelineItemBytes(this.replayBuffer[existing]);
       this.replayBuffer[existing] = item;
-      this.replayTextBytes += textBytes;
+      this.replayTextBytes += itemBytes;
     } else {
       this.replayBuffer.push(item);
-      this.replayTextBytes += textBytes;
+      this.replayTextBytes += itemBytes;
     }
     this.trimReplayBuffer();
   }
 
   private trimReplayBuffer(): void {
     if (this.maxReplayBytes <= 0) return;
-    while (this.replayTextBytes > this.maxReplayBytes) {
-      const textIndexes = this.replayBuffer.flatMap((item, index) =>
-        timelineTextBytes(item) > 0 ? [index] : []);
-      if (textIndexes.length <= 1) return;
-      const [oldest] = textIndexes;
-      this.replayTextBytes -= timelineTextBytes(this.replayBuffer[oldest]);
-      this.replayBuffer.splice(oldest, 1);
+    while (this.replayTextBytes > this.maxReplayBytes && this.replayBuffer.length > 1) {
+      const oldest = this.replayBuffer.shift()!;
+      this.replayTextBytes -= timelineItemBytes(oldest);
     }
   }
 }
@@ -328,10 +323,11 @@ function defaultReplayBytes(maxAssistantBytes: number, maxUserBytes: number): nu
   return configured > 0 ? Math.min(configured, MAX_DEFAULT_REPLAY_BYTES) : 0;
 }
 
-function timelineTextBytes(item: ProviderTimelineItem): number {
-  return item.type === "user_message" || item.type === "assistant_message" || item.type === "reasoning"
-    ? Buffer.byteLength(item.text)
-    : 0;
+function timelineItemBytes(item: ProviderTimelineItem): number {
+  if (item.type === "user_message" || item.type === "assistant_message" || item.type === "reasoning") {
+    return Buffer.byteLength(item.text);
+  }
+  return Buffer.byteLength(JSON.stringify(item));
 }
 
 function revisionBase(id: string): { base: string; revision: number } {

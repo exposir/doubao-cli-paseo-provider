@@ -1188,3 +1188,82 @@ test("an assistant message over the cap is truncated too", async () => {
   assert.match(assistantText(events), /output truncated/);
   assert.ok(Buffer.byteLength(assistantText(events)) < 80);
 });
+
+test("stream-json finishes in-flight tool cards on interrupt and failure without touching completed ones", async (t) => {
+  const interruptedCli = fakeCli([
+    `printf '%s\\n' '{"type":"system","session_id":"sess-1"}'`,
+    `printf '%s\\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"done-1","name":"Read","input":{"file_path":"a.txt"}}]}}'`,
+    `printf '%s\\n' '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"done-1","is_error":false,"content":"ok"}]}}'`,
+    `printf '%s\\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"hang-1","name":"Bash","input":{"command":"sleep 10"}}]}}'`,
+    `exec sleep 10`,
+  ].join("\n"));
+  t.after(() => rmSync(interruptedCli.dir, { recursive: true, force: true }));
+
+  const cancelEvents: ProviderEvent[] = [];
+  const cancelSession = createSession(interruptedCli, interruptedCli.dir, cancelEvents);
+  const running = cancelSession.prompt(prompt());
+  await waitFor(() => cancelEvents.some((event) =>
+    event.type === "timeline.item" && event.item.type === "tool_call" && event.item.callId === "hang-1"));
+  await cancelSession.interrupt();
+  await running;
+
+  const cancelTools = cancelEvents
+    .filter((event) => event.type === "timeline.item" && event.item.type === "tool_call")
+    .map((event) => (event.type === "timeline.item" && event.item.type === "tool_call" ? event.item : null))
+    .filter((item): item is NonNullable<typeof item> => item !== null);
+  assert.equal(cancelTools.filter((item) => item.callId === "done-1").at(-1)?.status, "completed");
+  assert.equal(cancelTools.filter((item) => item.callId === "hang-1").at(-1)?.status, "canceled");
+
+  const failedCli = fakeCli([
+    `printf '%s\\n' '{"type":"system","session_id":"sess-1"}'`,
+    `printf '%s\\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"crash-1","name":"Bash","input":{"command":"boom"}}]}}'`,
+    `exit 2`,
+  ].join("\n"));
+  t.after(() => rmSync(failedCli.dir, { recursive: true, force: true }));
+
+  const failEvents: ProviderEvent[] = [];
+  await createSession(failedCli, failedCli.dir, failEvents).prompt(prompt());
+  const failedTool = failEvents
+    .filter((event) => event.type === "timeline.item" && event.item.type === "tool_call")
+    .map((event) => (event.type === "timeline.item" && event.item.type === "tool_call" ? event.item : null))
+    .at(-1);
+  assert.equal(failedTool?.status, "failed");
+});
+
+test("stream-json flushes a partial interaction_ask buffer before a tool call", async (t) => {
+  const cli = fakeCli([
+    `printf '%s\\n' '{"type":"system","session_id":"sess-1"}'`,
+    `printf '%s\\n' '{"type":"stream_event","message_id":"m1","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"<inter"}}}'`,
+    `printf '%s\\n' '{"type":"assistant","message":{"id":"m1:tool","content":[{"type":"tool_use","id":"t1","name":"Read","input":{"file_path":"a.txt"}}]}}'`,
+    `printf '%s\\n' '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","is_error":false,"content":"ok"}]}}'`,
+    `printf '%s\\n' '{"type":"stream_event","message_id":"m2","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"after tool"}}}'`,
+    `printf '%s\\n' '{"type":"result","subtype":"success","is_error":false,"message_id":"m2","result":{"type":"text","content":"after tool"}}'`,
+  ].join("\n"));
+  t.after(() => rmSync(cli.dir, { recursive: true, force: true }));
+
+  const events: ProviderEvent[] = [];
+  await createSession(cli, cli.dir, events).prompt(prompt());
+  const messages = assistantMessages(events);
+  assert.equal(messages.length, 2);
+  assert.equal(messages[0]?.text, "<inter");
+  assert.equal(messages[1]?.text, "after tool");
+});
+
+test("stream-json normalizes saved ACP permission modes in config and CLI args", async (t) => {
+  const cli = fakeCli(HAPPY);
+  t.after(() => rmSync(cli.dir, { recursive: true, force: true }));
+
+  const events: ProviderEvent[] = [];
+  const session = createSession(cli, cli.dir, events, {
+    catalog: CATALOG,
+    config: { mode: "default" },
+  });
+  session.open("open-1", ["prompt.message", "session.configure"]);
+  const config = events.find((event) => event.type === "session.config");
+  assert.ok(config && config.type === "session.config");
+  assert.equal(config.config.mode, "ask_risky");
+
+  await session.prompt(prompt());
+  const args = readFileSync(join(cli.dir, "args.log"), "utf8").trim();
+  assert.doesNotMatch(args, /--permission-mode/);
+});

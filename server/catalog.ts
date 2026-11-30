@@ -34,7 +34,22 @@ interface RawModel {
 }
 
 const CACHE_TTL_MS = 5 * 60 * 1000;
+const MAX_CACHE_ENTRIES = 64;
 const cache = new Map<string, { value: ProviderCatalog; at: number }>();
+
+function storeCatalogCache(key: string, value: ProviderCatalog, ttl: number): void {
+  const now = Date.now();
+  cache.delete(key);
+  for (const [entryKey, entry] of cache) {
+    if (ttl > 0 && now - entry.at >= ttl) cache.delete(entryKey);
+  }
+  while (cache.size >= MAX_CACHE_ENTRIES) {
+    const oldest = cache.keys().next().value;
+    if (oldest === undefined) break;
+    cache.delete(oldest);
+  }
+  cache.set(key, { value, at: now });
+}
 interface SharedProbe {
   promise: Promise<ProviderCatalog>;
   controller: AbortController;
@@ -102,7 +117,7 @@ export async function loadCatalog(
     .then((catalog) => {
       // Do not poison the TTL cache with an empty fallback when a transient probe returns nothing.
       if (!controller.signal.aborted && catalog.models.length > 0) {
-        cache.set(key, { value: catalog, at: Date.now() });
+        storeCatalogCache(key, catalog, ttl);
       }
       return catalog;
     })

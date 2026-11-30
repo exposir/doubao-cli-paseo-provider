@@ -348,3 +348,17 @@ printf '%s\\n' '{"type":"result","subtype":"success","is_error":false,"result":{
   assert.equal(second.models[0].id, "m1");
   assert.equal(callCount(dir), 2);
 });
+
+test("loadCatalog bounds cache growth across many distinct environments", async (t) => {
+  clearCatalogCache();
+  const { launch, dir } = countingCli();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  await loadCatalog({ ...launch, env: { IDX: "0" } });
+  for (let i = 1; i <= 64; i += 1) {
+    await loadCatalog({ ...launch, env: { IDX: String(i) } });
+  }
+  const callsBeforeReload = callCount(dir);
+  await loadCatalog({ ...launch, env: { IDX: "0" } });
+  assert.equal(callCount(dir), callsBeforeReload + 1);
+});

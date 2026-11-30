@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { buildTurnArgs } from "../server/args.js";
+import { buildTurnArgs, normalizeStreamMode } from "../server/args.js";
 
 test("a fresh turn asks for streaming JSON and reads the prompt from stdin", () => {
   assert.deepEqual(buildTurnArgs({ cwd: "/root/work" }), [
@@ -50,4 +50,16 @@ test("model, effort and permission mode are forwarded", () => {
 test("unset optional fields are omitted entirely", () => {
   const args = buildTurnArgs({ sessionId: null, model: undefined });
   assert.deepEqual(args, ["-p", "-", "--output-format", "stream-json"]);
+});
+
+test("ACP modes are mapped or omitted when switching back to stream-json", () => {
+  assert.equal(normalizeStreamMode("bypass_permissions"), "always_allow");
+  assert.equal(normalizeStreamMode("default"), undefined);
+  assert.equal(normalizeStreamMode("plan"), undefined);
+  assert.deepEqual(buildTurnArgs({ mode: "bypass_permissions" }), [
+    "-p", "-", "--output-format", "stream-json", "--permission-mode", "always_allow",
+  ]);
+  assert.deepEqual(buildTurnArgs({ mode: "default" }), [
+    "-p", "-", "--output-format", "stream-json",
+  ]);
 });

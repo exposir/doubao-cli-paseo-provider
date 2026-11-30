@@ -826,12 +826,11 @@ export function buildAcpElicitationResponse(
       continue;
     }
 
-    const parsed = parseMultiSelectAnswer(rawAnswer, question.options);
-    if (!parsed) return { action: "cancel" };
-    const { matched, unmatched } = parsed;
+    const { matched, unmatched } = parseMultiSelectAnswer(rawAnswer, question.options);
     if (unmatched && !question.allowOther) return { action: "cancel" };
+    if (matched.length === 0 && !unmatched) return { action: "cancel" };
     content[question.id] = matched;
-    if (unmatched && question.allowOther) {
+    if (unmatched) {
       content[`${question.id}:text`] = unmatched;
     }
   }
@@ -841,7 +840,7 @@ export function buildAcpElicitationResponse(
 function parseMultiSelectAnswer(
   rawAnswer: string,
   options: AcpQuestion["options"],
-): { matched: string[]; unmatched: string } | null {
+): { matched: string[]; unmatched: string } {
   const candidates = options.flatMap((option) => [
     { text: option.label, value: option.value },
     { text: option.value, value: option.value },
@@ -860,7 +859,7 @@ function parseMultiSelectAnswer(
     if (!remaining.startsWith(", ")) break;
     remaining = remaining.slice(2);
   }
-  return remaining && !matched.length ? null : { matched, unmatched: remaining };
+  return { matched, unmatched: remaining };
 }
 
 function permissionDescription(detail: ProviderToolCallDetail, call: RpcObject): string | undefined {

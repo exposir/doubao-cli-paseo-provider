@@ -9,7 +9,7 @@ import type {
   ProviderPrompt,
   ProviderSessionConfig,
 } from "@getpaseo/plugin/server/provider";
-import { buildTurnArgs } from "./args.js";
+import { buildTurnArgs, normalizeStreamMode } from "./args.js";
 import { signalProcessGroup, spawnTurn, stopProcess } from "./cli.js";
 import { DoubaoError, summarizeStderr, withErrorHint } from "./errors.js";
 import { BoundedText, requireFreeDisk, resolveLimits, type Limits } from "./limits.js";
@@ -97,6 +97,7 @@ export class Session {
   private lastEmittedText = "";
   private emittedAnyAssistantText = false;
   private readonly toolCalls = new Map<string, ToolCall>();
+  private readonly completedTools = new Set<string>();
   private readonly canceledTools = new Set<string>();
   private flushTimer: NodeJS.Timeout | null = null;
   private turnAbort?: AbortController;
@@ -175,7 +176,7 @@ export class Session {
       sessionId: this.id,
       config: {
         model,
-        mode: this.config.mode ?? catalog.defaultMode,
+        mode: normalizeStreamMode(this.config.mode) ?? catalog.defaultMode,
         thinkingOption:
           this.config.thinkingOption ??
           modelCatalog?.defaultThinkingOptionId ??
@@ -233,6 +234,7 @@ export class Session {
       this.lastEmittedBytes = 0;
       this.lastEmitAt = 0;
       this.toolCalls.clear();
+      this.completedTools.clear();
       this.canceledTools.clear();
 
       const state = createTurnState();
@@ -368,6 +370,7 @@ export class Session {
       this.activeProcess = null;
       this.turn = null;
       const failTurn = (message: string, code: string) => {
+        this.finishRunningTools("failed");
         logId = state.logId;
         const trace = logId ? ` (log_id: ${logId})` : "";
         const error = withErrorHint({ message, code });
@@ -397,6 +400,7 @@ export class Session {
       }
 
       if (this.interrupted) {
+        this.finishRunningTools("canceled");
         this.emit({ type: "session.turn", sessionId: this.id, turnId, state: "canceled" });
         return;
       }
@@ -471,6 +475,7 @@ export class Session {
         });
       }
 
+      this.finishRunningTools("completed");
       outcome = "completed";
       this.emit({ type: "session.turn", sessionId: this.id, turnId, state: "completed" });
     } finally {
@@ -521,6 +526,7 @@ export class Session {
     for (const toolEvent of extractToolEvents(event)) {
       const key = toolCallKey(toolEvent);
       if (toolEvent.kind === "call") {
+        flushMessageSanitizer(state, this.limits.maxAssistantBytes);
         if (state.text) {
           this.clearFlushTimer();
           this.flushText(true);
@@ -529,6 +535,8 @@ export class Session {
           this.lastEmittedText = "";
           this.lastEmittedBytes = 0;
           this.lastEmitAt = 0;
+        } else {
+          state.sanitizer.reset();
         }
         this.toolCalls.set(key, toolEvent);
         this.emitTool(toolEvent);
@@ -554,7 +562,10 @@ export class Session {
         // Never let a late tool_result overwrite a tool call we explicitly canceled.
         if (this.canceledTools.has(key)) continue;
         const call = this.toolCalls.get(key);
-        if (call) this.emitTool(call, toolEvent);
+        if (call) {
+          this.completedTools.add(key);
+          this.emitTool(call, toolEvent);
+        }
       }
     }
 
@@ -586,6 +597,23 @@ export class Session {
       sessionId: this.id,
       item: { ...item, status: "canceled", error: null },
     });
+  }
+
+  private finishRunningTools(state: "completed" | "canceled" | "failed"): void {
+    for (const [key, call] of this.toolCalls) {
+      if (this.completedTools.has(key) || this.canceledTools.has(key)) continue;
+      this.canceledTools.add(key);
+      if (state === "failed") {
+        const item = buildToolItem(call);
+        this.emit({
+          type: "timeline.item",
+          sessionId: this.id,
+          item: { ...item, status: "failed", error: { message: "Doubao turn failed" } },
+        });
+      } else {
+        this.cancelTool(call);
+      }
+    }
   }
 
   private rememberSessionId(sessionId: string): void {

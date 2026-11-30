@@ -1091,6 +1091,12 @@ test("ACP elicitation maps Paseo questions and constructs schema-valid answers",
     action: "accept",
     content: { regions: ["north-south"], "regions:text": "custom region" },
   });
+  assert.deepEqual(buildAcpElicitationResponse(commaOption, {
+    behavior: "allow", updatedInput: { answers: { Regions: "custom only" } },
+  }), {
+    action: "accept",
+    content: { regions: [], "regions:text": "custom only" },
+  });
 
   const strictMulti = buildAcpElicitationRequest("strict-multi", {
     requestedSchema: {
@@ -1106,6 +1112,9 @@ test("ACP elicitation maps Paseo questions and constructs schema-valid answers",
   });
   assert.deepEqual(buildAcpElicitationResponse(strictMulti, {
     behavior: "allow", updatedInput: { answers: { Features: "A, typo" } },
+  }), { action: "cancel" });
+  assert.deepEqual(buildAcpElicitationResponse(strictMulti, {
+    behavior: "allow", updatedInput: { answers: { Features: "only unknown" } },
   }), { action: "cancel" });
 
   const duplicates = buildAcpElicitationRequest("question-2", {
@@ -2791,6 +2800,38 @@ test("AcpTimeline replay budgets each message and retains the newest conversatio
       : item.type),
     ["user_message:5:NEW-2", "assistant_message:5:NEW-A"],
   );
+});
+
+test("AcpTimeline replay coalesces tool updates and trims old tool cards under maxReplayBytes", () => {
+  const items: ProviderTimelineItem[] = [];
+  const timeline = new AcpTimeline("replay-tools", 4096, 4096, (item) => items.push(item), {
+    maxReplayBytes: 400,
+  });
+
+  timeline.update({
+    sessionUpdate: "tool_call", toolCallId: "t1", kind: "execute", status: "running",
+    title: "old command", rawInput: { command: "echo old" },
+  }, true);
+  timeline.update({
+    sessionUpdate: "tool_call_update", toolCallId: "t1", status: "completed",
+    rawOutput: { output: "x".repeat(250), exitCode: 0 },
+  }, true);
+  timeline.update({
+    sessionUpdate: "tool_call", toolCallId: "t2", kind: "execute", status: "running",
+    title: "new command", rawInput: { command: "echo new" },
+  }, true);
+  timeline.update({
+    sessionUpdate: "tool_call_update", toolCallId: "t2", status: "completed",
+    rawOutput: { output: "ok", exitCode: 0 },
+  }, true);
+  timeline.finish();
+
+  assert.equal(items.length, 1);
+  assert.equal(items[0].type, "tool_call");
+  if (items[0].type === "tool_call") {
+    assert.equal(items[0].callId, "t2");
+    assert.equal(items[0].status, "completed");
+  }
 });
 
 test("ACP accepts a prompt submitted synchronously inside the session.ready callback", async (t) => {
