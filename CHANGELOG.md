@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.1 — 2026-12-02
+
+### Fixed
+
+- `stream-json` no longer re-emits the `headless-approvals` warning notice when Paseo restores a persisted session (`persistence` + `history: "skip"`). This eliminates duplicate warning banners on session wake/restart and prevents the newly appended notice from stretching the previous turn's reported duration in Paseo's timeline. Initial opens and external CLI session imports (`history: "replay"`) still emit the warning once.
+
 ## 0.2.0 — 2026-11-30
 
 ### Added

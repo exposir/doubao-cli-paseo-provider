@@ -1,6 +1,6 @@
 {
   "name": "doubao-cli-paseo-provider",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Doubao CLI provider plugin for Paseo: streaming turns, resume, dynamic model catalogue",
   "private": true,
   "type": "module",
