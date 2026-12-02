@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.0 — 2026-12-02
+
+### Changed
+
+- Switched the default transport from headless `stream-json` (`doubao -p`) to the native **ACP** driver (`doubao acp serve`), giving all sessions interactive tool approvals, structured questions, image vision, reasoning streams, slash commands/skills, and `stdio` MCP forwarding out of the box — without the headless no-approval-gate warning banner. Set `DOUBAO_PASEO_TRANSPORT=stream-json` to opt back into the per-turn headless CLI transport.
+- Normalized saved `stream-json` permission modes when resuming existing sessions over ACP (`always_allow` → `bypass_permissions`; `ask_risky` / `ask_always` → `default`), mirroring the existing ACP → `stream-json` normalization.
+
 ## 0.2.1 — 2026-12-02
 
 ### Fixed

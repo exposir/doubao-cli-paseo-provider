@@ -104,6 +104,14 @@ export function acpPersistence(sessionId: string | null): ProviderPersistence {
   return { version: 1, data: { sessionId } };
 }
 
+/** Map saved stream-json permission modes to their ACP equivalents on cross-transport resume. */
+export function normalizeAcpMode(mode?: string | null): string | null | undefined {
+  if (mode === null || mode === undefined) return mode;
+  if (mode === "always_allow") return "bypass_permissions";
+  if (mode === "ask_risky" || mode === "ask_always") return "default";
+  return mode;
+}
+
 export class AcpSession {
   private readonly id: string;
   private readonly config: SessionConfig;
@@ -147,7 +155,7 @@ export class AcpSession {
     this.systemPromptPending = !this.bound && Boolean(this.systemPrompt);
     this.selection = {
       model: this.config.model,
-      mode: this.config.mode,
+      mode: normalizeAcpMode(this.config.mode) ?? undefined,
       thinkingOption: this.config.thinkingOption,
     };
   }
@@ -801,7 +809,7 @@ export class AcpSession {
       onResult: (result: RpcObject) => this.updateConfig(result),
     };
     const target = (key: keyof Selection) => changes[key] === null ? this.defaults?.[key] : changes[key];
-    const mode = target("mode");
+    const mode = normalizeAcpMode(target("mode"));
     const model = target("model");
     let effort = target("thinkingOption");
     const sessionId = this.sessionId!;

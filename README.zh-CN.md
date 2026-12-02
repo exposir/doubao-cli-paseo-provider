@@ -39,10 +39,10 @@ paseo plugin ls
 paseo run --provider doubao "只回复：PONG"
 ```
 
-需要交互式 Edit / Bash 工具审批、提问表单、视觉读图、斜杠命令、思考流和 `stdio` MCP 透传时，在 daemon 环境变量中开启内置 ACP 驱动：
+默认使用内置 **ACP** 驱动（`doubao acp serve`），开箱即支持交互式 Edit / Bash 工具审批、提问表单、视觉读图、斜杠命令、思考流和 `stdio` MCP 透传。如果需要空闲零常驻进程的无头模式，可在 daemon 环境变量中切换回 `stream-json`：
 
 ```bash
-export DOUBAO_PASEO_TRANSPORT=acp
+export DOUBAO_PASEO_TRANSPORT=stream-json
 ```
 
 <details>
@@ -61,17 +61,16 @@ paseo plugin install .
 
 ## 为什么做这个
 
-这个插件将豆包 CLI 接入 Paseo。默认的 `stream-json` 每轮启动一个进程，使用豆包分配的会话 ID
-续聊。可选的原生 ACP 驱动连接 `doubao acp serve`，提供交互式审批、斜杠命令、云端 Skills、思考流、
-计划和历史回放。
+这个插件将豆包 CLI 接入 Paseo。默认的原生 **ACP** 驱动连接 `doubao acp serve`，提供交互式审批、斜杠命令、
+云端 Skills、思考流、计划、视觉读图和历史回放；可选的 `stream-json` 模式每轮启动一个无头进程，使用豆包分配的会话 ID 续聊。
 
 ## 特性
 
 | | |
 | --- | --- |
 | **流式输出** | `stream_event` 增量合并为少量时间线更新，而不是每个 token 一条。 |
-| **原生续聊** | `stream-json` 使用 `--resume`。ACP 使用 `session/load` 恢复已绑定的云端会话。 |
-| **原生 ACP 能力** | 可选 ACP 支持图片文件供豆包 Read 视觉读取、交互问题、工作区文本回调和 `systemPrompt`。 |
+| **原生续聊** | ACP 使用 `session/load` 恢复已绑定的云端会话；`stream-json` 使用 `--resume`。 |
+| **原生 ACP 能力** | 默认 ACP 支持交互式工具审批、图片文件供豆包 Read 视觉读取、交互问题、工作区文本回调和 `systemPrompt`。 |
 | **动态目录** | 模型、每个模型的 effort 档位和默认值来自 `doubao model list --output-format json`，不硬编码、不依赖中英文文案。 |
 | **会话发现** | Paseo 通过 `doubao --list --output-format json` 或 ACP `session/list` 获取会话。 |
 | **工具卡片** | `tool_use` / `tool_result` 映射为 Paseo 的 shell、read、write、edit、search、fetch 卡片，带 running/completed/failed 状态。 |
@@ -94,25 +93,25 @@ flowchart LR
 
 内置两种传输模式（零额外运行依赖）：
 
-- **`stream-json`（默认）**：每轮启动一个 CLI 进程，提示词通过标准输入（`-p -`）传入，续聊走 `--resume <原生id>`：
+- **`acp`（默认）**：直接通过双向 JSON-RPC 2.0 对接 `doubao acp serve`，空闲自动回收进程，下次交互通过 `session/load` 透明热重载云端会话。
+
+- **`stream-json`（通过 `DOUBAO_PASEO_TRANSPORT=stream-json` 启用）**：每轮启动一个 CLI 进程，提示词通过标准输入（`-p -`）传入，续聊走 `--resume <原生id>`：
 
 ```bash
 doubao --resume <原生id> -p - --output-format stream-json \
        -C <工作区> --model <模型id> --effort <档位> --permission-mode <模式>
 ```
 
-- **`acp`（通过 `DOUBAO_PASEO_TRANSPORT=acp` 启用）**：直接通过双向 JSON-RPC 2.0 对接 `doubao acp serve`，空闲自动回收进程，下次交互通过 `session/load` 透明热重载云端会话。
-
-| 能力 | `stream-json`（默认） | `acp`（`DOUBAO_PASEO_TRANSPORT=acp`） |
+| 能力 | `acp`（默认） | `stream-json`（`DOUBAO_PASEO_TRANSPORT=stream-json`） |
 | --- | --- | --- |
-| 进程模型 | 每轮一个进程，空闲 0 RSS | 常驻 stdio 会话，默认空闲 5 分钟自动回收 |
-| 原生续聊 | `--resume <原生id>` | `session/load`（透明热重载） |
-| 交互式工具审批 | 不支持（无头模式服务端审批会被自动拒绝） | 支持（`session/request_permission` → `paseo permit`） |
-| 交互式提问表单 | 不支持 | 支持（`elicitation/create` → Paseo `question`） |
-| 图片输入 | 文本摘要 | 通过会话私有临时文件交给豆包 Read 真视觉识别 |
-| 工作区文本与 `systemPrompt` | 提示词文本拼接 | `resource_link` + `fs/read_text_file`（64 KiB 上限）与干净首轮 `systemPrompt` |
-| 斜杠命令、Skills、计划、思考流 | 不支持 | 支持（`command` / `skill` 分类、思考流、计划更新） |
-| `stdio` MCP 透传 | 不支持 | 支持 |
+| 进程模型 | 常驻 stdio 会话，默认空闲 5 分钟自动回收 | 每轮一个进程，空闲 0 RSS |
+| 原生续聊 | `session/load`（透明热重载） | `--resume <原生id>` |
+| 交互式工具审批 | 支持（`session/request_permission` → `paseo permit`） | 不支持（无头模式服务端审批会被自动拒绝） |
+| 交互式提问表单 | 支持（`elicitation/create` → Paseo `question`） | 不支持 |
+| 图片输入 | 通过会话私有临时文件交给豆包 Read 真视觉识别 | 文本摘要 |
+| 工作区文本与 `systemPrompt` | `resource_link` + `fs/read_text_file`（64 KiB 上限）与干净首轮 `systemPrompt` | 提示词文本拼接 |
+| 斜杠命令、Skills、计划、思考流 | 支持（`command` / `skill` 分类、思考流、计划更新） | 不支持 |
+| `stdio` MCP 透传 | 支持 | 不支持 |
 
 ## 前置要求
 
@@ -168,7 +167,7 @@ export DOUBAO_PASEO_MIN_FREE_DISK_MB=1024
 
 | 环境变量 | 对应限制 |
 | --- | --- |
-| `DOUBAO_PASEO_TRANSPORT` | `stream-json`（默认）或 `acp`（`doubao acp serve`） |
+| `DOUBAO_PASEO_TRANSPORT` | `acp`（默认，`doubao acp serve`）或 `stream-json` |
 | `DOUBAO_PASEO_MAX_TURNS` | `maxConcurrentTurns` |
 | `DOUBAO_PASEO_MAX_TURN_MS` | `maxTurnMs` |
 | `DOUBAO_PASEO_STALL_MS` | `stallTimeoutMs` |
@@ -178,10 +177,9 @@ export DOUBAO_PASEO_MIN_FREE_DISK_MB=1024
 | `DOUBAO_PASEO_MAX_PROMPT_BYTES` | `maxPromptBytes` |
 | `DOUBAO_PASEO_MIN_FREE_DISK_MB` | `minFreeDiskBytes` |
 
-### ACP 模式（可选）
+### ACP 模式（默认）
 
-在 daemon 环境变量中设置 `DOUBAO_PASEO_TRANSPORT=acp`（或在嵌入时调用
-`createDoubaoProvider({ transport: "acp" })`），即可启用自研豆包原生 ACP v1 驱动。它零新增运行依赖，直接通过 JSON-RPC 2.0 对接 `doubao acp serve`（2.38.4），兼容 Paseo **0.15.0**、**0.17.6** 和 **0.18.1**。宿主提供 `session.launch_wrap` 时可包装会话启动命令。
+默认（或显式设置 `DOUBAO_PASEO_TRANSPORT=acp` / `createDoubaoProvider({ transport: "acp" })`）即使用自研豆包原生 ACP v1 驱动。它零新增运行依赖，直接通过 JSON-RPC 2.0 对接 `doubao acp serve`（2.38.4+），兼容 Paseo **0.15.0**、**0.17.6** 和 **0.18.1**。宿主提供 `session.launch_wrap` 时可包装会话启动命令。如需回退至无头每轮进程模式，设置 `DOUBAO_PASEO_TRANSPORT=stream-json`。
 
 <p align="center">
   <img src="docs/assets/acp-approval.png" width="760" alt="Paseo ACP 模式下的交互式 Edit Diff 审批界面">

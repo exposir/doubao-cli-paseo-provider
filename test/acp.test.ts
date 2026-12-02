@@ -49,6 +49,7 @@ import {
   toAcpMcpServers,
 } from "../server/acp-protocol.js";
 import { AcpTimeline } from "../server/acp-timeline.js";
+import { normalizeAcpMode } from "../server/acp-session.js";
 import { baseCliArgs, hasAcpFlag } from "../server/cli.js";
 import { createDoubaoProvider, resolveTransport } from "../server/provider.js";
 import type { Limits } from "../server/limits.js";
@@ -590,14 +591,32 @@ function alive(pid: number): boolean {
   }
 }
 
-test("ACP negotiation keeps stream-json as default and opts into ACP explicitly or by environment", () => {
-  assert.equal(resolveTransport(undefined, {}), "stream-json");
-  assert.equal(resolveTransport(undefined, { DOUBAO_PASEO_TRANSPORT: "ACP" }), "acp");
+test("ACP negotiation defaults to ACP and opts into stream-json explicitly or by environment", () => {
+  assert.equal(resolveTransport(undefined, {}), "acp");
+  assert.equal(resolveTransport(undefined, { DOUBAO_PASEO_TRANSPORT: "STREAM-JSON" }), "stream-json");
+  assert.equal(resolveTransport("acp", { DOUBAO_PASEO_TRANSPORT: "stream-json" }), "acp");
   assert.equal(resolveTransport("stream-json", { DOUBAO_PASEO_TRANSPORT: "acp" }), "stream-json");
-  const registration = createDoubaoProvider({ transport: "acp" });
+  const registration = createDoubaoProvider();
   assert.equal(registration.id, "doubao");
   assert.deepEqual(registration.command, ["doubao", "acp", "serve"]);
   assert.equal("launchWrap" in registration && registration.launchWrap === true, isProviderCapability("session.launch_wrap"));
+});
+
+test("ACP normalizes saved stream-json permission modes on cross-transport open", async (t) => {
+  assert.equal(normalizeAcpMode("always_allow"), "bypass_permissions");
+  assert.equal(normalizeAcpMode("ask_risky"), "default");
+  assert.equal(normalizeAcpMode("ask_always"), "default");
+  assert.equal(normalizeAcpMode("plan"), "plan");
+  assert.equal(normalizeAcpMode(null), null);
+  assert.equal(normalizeAcpMode(undefined), undefined);
+
+  const a = await attach(fixture(t));
+  await a.open("s", {
+    persistence: { version: 1, data: { doubaoSessionId: "stream-mode-1" } },
+    config: { mode: "always_allow" },
+  });
+  const setMode = a.wire().find(({ method }) => method === "session/set_mode");
+  assert.equal(setMode?.params?.modeId, "bypass_permissions");
 });
 
 test("ACP status strips acp serve and --acp and applies the no-update guard", async (t) => {

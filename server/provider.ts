@@ -34,7 +34,7 @@ export type DoubaoTransport = "stream-json" | "acp";
 
 export interface DoubaoProviderOptions {
   limits?: Partial<Limits>;
-  /** Protocol backend: `stream-json` (default, per-turn process) or `acp` (`doubao acp serve`). */
+  /** Protocol backend: `acp` (default, `doubao acp serve`) or `stream-json` (per-turn process). */
   transport?: DoubaoTransport;
   /** Startup timeout when `transport` is `acp`. */
   acpStartupTimeoutMs?: number;
@@ -45,7 +45,7 @@ export function resolveTransport(
   env: NodeJS.ProcessEnv = process.env,
 ): DoubaoTransport {
   if (explicit === "acp" || explicit === "stream-json") return explicit;
-  return env.DOUBAO_PASEO_TRANSPORT?.trim().toLowerCase() === "acp" ? "acp" : "stream-json";
+  return env.DOUBAO_PASEO_TRANSPORT?.trim().toLowerCase() === "stream-json" ? "stream-json" : "acp";
 }
 
 export function createDoubaoProvider(options: DoubaoProviderOptions = {}): DoubaoProviderRegistration {

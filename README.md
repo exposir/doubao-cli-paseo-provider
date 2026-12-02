@@ -39,10 +39,10 @@ paseo plugin ls
 paseo run --provider doubao "Reply with exactly: PONG"
 ```
 
-Want interactive Edit/Bash approval prompts, structured questions, image vision, slash commands, reasoning streams, and `stdio` MCP forwarding? Enable the built-in ACP driver in your daemon environment:
+Interactive Edit/Bash approval prompts, structured questions, image vision, slash commands, reasoning streams, and `stdio` MCP forwarding work out of the box via the default built-in **ACP** driver (`doubao acp serve`). Need the zero-idle-RSS per-turn headless CLI instead? Opt into `stream-json` in your daemon environment:
 
 ```bash
-export DOUBAO_PASEO_TRANSPORT=acp
+export DOUBAO_PASEO_TRANSPORT=stream-json
 ```
 
 <details>
@@ -61,18 +61,18 @@ paseo plugin install .
 
 ## Why this exists
 
-This plugin connects Paseo to Doubao CLI. The default `stream-json` transport runs one
-process per turn and resumes with the session ID assigned by Doubao. The optional native ACP
-transport connects to `doubao acp serve` for interactive approval, slash commands and cloud
-skills, reasoning, plans, and conversation replay.
+This plugin connects Paseo to Doubao CLI. The default native **ACP** transport connects to
+`doubao acp serve` for interactive approval, slash commands and cloud skills, reasoning, plans,
+image vision, and conversation replay. The optional `stream-json` transport runs one headless
+process per turn and resumes with the session ID assigned by Doubao.
 
 ## Features
 
 | | |
 | --- | --- |
 | **Streaming turns** | `stream_event` deltas are coalesced into a small number of timeline updates, not one per token. |
-| **Native resume** | `stream-json` continues with `--resume`. ACP restores bound cloud sessions with `session/load`. |
-| **Native ACP parity** | Opt-in ACP supports image files for Doubao Read vision, interactive questions, workspace text callbacks and `systemPrompt`. |
+| **Native resume** | ACP restores bound cloud sessions with `session/load`. `stream-json` continues with `--resume`. |
+| **Native ACP parity** | Default ACP supports interactive tool approvals, image files for Doubao Read vision, interactive questions, workspace text callbacks and `systemPrompt`. |
 | **Dynamic catalogue** | Models, per-model effort levels and defaults come from `doubao model list --output-format json`. No hard-coded names, no locale-dependent parsing. |
 | **Session discovery** | Paseo receives sessions from `doubao --list --output-format json` or ACP `session/list`. |
 | **Tool cards** | `tool_use` / `tool_result` become Paseo tool cards (shell, read, write, edit, search, fetch) with running/completed/failed states. |
@@ -95,25 +95,25 @@ flowchart LR
 
 Two transports are built in (zero extra runtime dependencies):
 
-- **`stream-json` (default)** — spawns one CLI process per turn with the prompt piped on stdin (`-p -`) and resumes via `--resume <native-id>`:
+- **`acp` (default)** — speaks bidirectional JSON-RPC 2.0 directly to `doubao acp serve`, reclaims idle processes automatically, and transparently reloads bound cloud sessions via `session/load`.
+
+- **`stream-json` (opt-in via `DOUBAO_PASEO_TRANSPORT=stream-json`)** — spawns one CLI process per turn with the prompt piped on stdin (`-p -`) and resumes via `--resume <native-id>`:
 
 ```bash
 doubao --resume <native-id> -p - --output-format stream-json \
        -C <workspace> --model <id> --effort <level> --permission-mode <mode>
 ```
 
-- **`acp` (opt-in via `DOUBAO_PASEO_TRANSPORT=acp`)** — speaks bidirectional JSON-RPC 2.0 directly to `doubao acp serve`, reclaims idle processes automatically, and transparently reloads bound cloud sessions via `session/load`.
-
-| Capability | `stream-json` (default) | `acp` (`DOUBAO_PASEO_TRANSPORT=acp`) |
+| Capability | `acp` (default) | `stream-json` (`DOUBAO_PASEO_TRANSPORT=stream-json`) |
 | --- | --- | --- |
-| Process model | 1 process per turn, 0 idle RSS | Persistent stdio session, reclaimed after 5 min idle |
-| Native session resume | `--resume <native-id>` | `session/load` (transparent hot reload) |
-| Interactive tool approvals | No (headless CLI auto-denies server approvals) | Yes (`session/request_permission` → `paseo permit`) |
-| Interactive questions | No | Yes (`elicitation/create` → Paseo `question`) |
-| Image input | Text summary | Real Doubao Read vision via session-private temp files |
-| Workspace text & `systemPrompt` | Prompt text formatting | `resource_link` + `fs/read_text_file` (64 KiB cap) & clean first-turn `systemPrompt` |
-| Slash commands, skills, plans, reasoning | No | Yes (`command` vs `skill` kinds, reasoning stream, plan updates) |
-| `stdio` MCP forwarding | No | Yes |
+| Process model | Persistent stdio session, reclaimed after 5 min idle | 1 process per turn, 0 idle RSS |
+| Native session resume | `session/load` (transparent hot reload) | `--resume <native-id>` |
+| Interactive tool approvals | Yes (`session/request_permission` → `paseo permit`) | No (headless CLI auto-denies server approvals) |
+| Interactive questions | Yes (`elicitation/create` → Paseo `question`) | No |
+| Image input | Real Doubao Read vision via session-private temp files | Text summary |
+| Workspace text & `systemPrompt` | `resource_link` + `fs/read_text_file` (64 KiB cap) & clean first-turn `systemPrompt` | Prompt text formatting |
+| Slash commands, skills, plans, reasoning | Yes (`command` vs `skill` kinds, reasoning stream, plan updates) | No |
+| `stdio` MCP forwarding | Yes | No |
 
 ## Requirements
 
@@ -171,7 +171,7 @@ export DOUBAO_PASEO_MIN_FREE_DISK_MB=1024
 
 | Environment variable | Limit |
 | --- | --- |
-| `DOUBAO_PASEO_TRANSPORT` | `stream-json` (default) or `acp` (`doubao acp serve`) |
+| `DOUBAO_PASEO_TRANSPORT` | `acp` (default, `doubao acp serve`) or `stream-json` |
 | `DOUBAO_PASEO_MAX_TURNS` | `maxConcurrentTurns` |
 | `DOUBAO_PASEO_MAX_TURN_MS` | `maxTurnMs` |
 | `DOUBAO_PASEO_STALL_MS` | `stallTimeoutMs` |
@@ -181,13 +181,13 @@ export DOUBAO_PASEO_MIN_FREE_DISK_MB=1024
 | `DOUBAO_PASEO_MAX_PROMPT_BYTES` | `maxPromptBytes` |
 | `DOUBAO_PASEO_MIN_FREE_DISK_MB` | `minFreeDiskBytes` |
 
-### ACP mode (opt-in)
+### ACP mode (default)
 
-Set `DOUBAO_PASEO_TRANSPORT=acp` in the daemon environment (or use
-`createDoubaoProvider({ transport: "acp" })` when embedding the provider) to use the self-owned
-Doubao-native ACP v1 driver. It speaks JSON-RPC 2.0 directly to `doubao acp serve` (2.38.4)
+By default (or explicitly via `DOUBAO_PASEO_TRANSPORT=acp` / `createDoubaoProvider({ transport: "acp" })`),
+the plugin uses the self-owned Doubao-native ACP v1 driver. It speaks JSON-RPC 2.0 directly to `doubao acp serve` (2.38.4+)
 with zero extra runtime dependencies and supports Paseo **0.15.0**, **0.17.6**, and **0.18.1**. Launch
-wrapping is available when the host offers `session.launch_wrap`.
+wrapping is available when the host offers `session.launch_wrap`. Set `DOUBAO_PASEO_TRANSPORT=stream-json`
+to switch back to the per-turn headless CLI transport.
 
 <p align="center">
   <img src="docs/assets/acp-approval.png" width="760" alt="Interactive Edit diff approval prompt in Paseo ACP mode">

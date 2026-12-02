@@ -5,7 +5,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ProviderEvent, ProviderLaunch } from "@getpaseo/plugin/server/provider";
 import { clearCatalogCache } from "../server/catalog.js";
-import { createDoubaoProvider } from "../server/provider.js";
+import { createDoubaoProvider as createProvider, type DoubaoProviderOptions } from "../server/provider.js";
+
+const createDoubaoProvider = (options: DoubaoProviderOptions = {}) =>
+  createProvider({ transport: "stream-json", ...options });
 
 function fakeCli(): { launch: ProviderLaunch; dir: string } {
   const dir = mkdtempSync(join(tmpdir(), "doubao-provider-"));

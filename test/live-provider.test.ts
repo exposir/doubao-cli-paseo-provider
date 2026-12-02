@@ -18,7 +18,7 @@ test(
   "live: a turn streams text and stores the native session id",
   { skip: !LIVE, timeout: 180_000 },
   async () => {
-    const registration = createDoubaoProvider();
+    const registration = createDoubaoProvider({ transport: "stream-json" });
     const connection = await registration.connect({
       versions: [1],
       capabilities: [
