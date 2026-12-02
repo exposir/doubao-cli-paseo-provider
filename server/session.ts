@@ -85,6 +85,7 @@ export class Session {
   private readonly limits: Limits;
 
   private doubaoSessionId: string | null;
+  private readonly hasPersistence: boolean;
   private turnInFlight = false;
   private activeProcess: ChildProcess | null = null;
   private stopActiveProcess?: () => Promise<ExitResult>;
@@ -113,6 +114,7 @@ export class Session {
     this.emitEvent = options.emit;
     this.limits = resolveLimits(options.limits);
     this.doubaoSessionId = readPersistedSessionId(options.persistence);
+    this.hasPersistence = options.persistence !== undefined;
   }
 
   public getPersistence(): ProviderPersistence | undefined {
@@ -128,7 +130,11 @@ export class Session {
     return !this.turnInFlight && this.activeProcess === null;
   }
 
-  public open(requestId: string, capabilities: readonly string[]): void {
+  public open(
+    requestId: string,
+    capabilities: readonly string[],
+    history: "replay" | "skip" = "skip",
+  ): void {
     this.emit({
       type: "session.opened",
       requestId,
@@ -149,7 +155,10 @@ export class Session {
       commands: [],
     });
 
-    if (process.env.DOUBAO_PASEO_SUPPRESS_NOTICES !== "1") {
+    // Core restoration (`persistence` + `history: "skip"`) already owns the initial notice on disk;
+    // re-emitting it appends a duplicate banner and stretches the prior turn's duration to wake time.
+    const restoringSavedTimeline = this.hasPersistence && history === "skip";
+    if (!restoringSavedTimeline && process.env.DOUBAO_PASEO_SUPPRESS_NOTICES !== "1") {
       this.emit({
         type: "session.notice",
         sessionId: this.id,

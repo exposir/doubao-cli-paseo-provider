@@ -720,3 +720,52 @@ printf '%s\\n' '{"type":"result","subtype":"success","is_error":false,"result":{
 
   await connection.close();
 });
+
+test("provider forwards history on session.open to suppress duplicate notices on core restore", async () => {
+  clearCatalogCache();
+  const { launch, dir } = sleepCli();
+  const registration = createDoubaoProvider();
+  const connection = await registration.connect({
+    versions: [1],
+    capabilities: ["prompt.message", "session.persistence"],
+    launch,
+  });
+
+  const events: ProviderEvent[] = [];
+  connection.onEvent((event) => events.push(event));
+
+  await connection.send({
+    type: "session.open",
+    requestId: "open-restore",
+    sessionId: "s-restore",
+    history: "skip",
+    persistence: { version: 1, data: { doubaoSessionId: "sess-1" } },
+    config: { cwd: dir, env: {}, mcpServers: {}, settings: {}, persist: true },
+  });
+  await waitFor(() =>
+    events.some((event) => event.type === "session.ready" && event.sessionId === "s-restore"),
+  );
+
+  await connection.send({
+    type: "session.open",
+    requestId: "open-import",
+    sessionId: "s-import",
+    history: "replay",
+    persistence: { version: 1, data: { doubaoSessionId: "sess-2" } },
+    config: { cwd: dir, env: {}, mcpServers: {}, settings: {}, persist: true },
+  });
+  await waitFor(() =>
+    events.some((event) => event.type === "session.ready" && event.sessionId === "s-import"),
+  );
+
+  assert.equal(
+    events.some((event) => event.type === "session.notice" && event.sessionId === "s-restore"),
+    false,
+  );
+  assert.equal(
+    events.some((event) => event.type === "session.notice" && event.sessionId === "s-import"),
+    true,
+  );
+
+  await connection.close();
+});

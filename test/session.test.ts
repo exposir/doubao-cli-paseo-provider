@@ -979,6 +979,33 @@ test("open warns that tool calls cannot be gated", () => {
   assert.match(notice.notice.title, /approval/i);
 });
 
+test("restoring a persisted session with history skip does not re-emit the approval notice", () => {
+  const cli = fakeCli(HAPPY);
+  for (const persistence of [
+    { version: 1, data: { doubaoSessionId: "sess-1" } },
+    { version: 1, data: { doubaoSessionId: null } },
+  ]) {
+    const events: ProviderEvent[] = [];
+    const session = createSession(cli, cli.dir, events, { persistence });
+    session.open("open-restore", ["prompt.message"], "skip");
+    assert.equal(events.some((event) => event.type === "session.notice"), false);
+  }
+});
+
+test("importing a persisted session with history replay still emits the approval notice once", () => {
+  const cli = fakeCli(HAPPY);
+  const events: ProviderEvent[] = [];
+  const session = createSession(cli, cli.dir, events, {
+    persistence: { version: 1, data: { doubaoSessionId: "sess-1" } },
+  });
+
+  session.open("open-import", ["prompt.message"], "replay");
+
+  const notices = events.filter((event) => event.type === "session.notice");
+  assert.equal(notices.length, 1);
+  assert.equal(notices[0].notice.id, "headless-approvals");
+});
+
 test("the approval notice can be suppressed for controlled environments", () => {
   process.env.DOUBAO_PASEO_SUPPRESS_NOTICES = "1";
   try {

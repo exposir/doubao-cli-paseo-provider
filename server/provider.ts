@@ -151,7 +151,7 @@ function createConnection(
         });
 
         sessions.set(input.sessionId, session);
-        session.open(input.requestId, capabilities);
+        session.open(input.requestId, capabilities, input.history);
 
         // The catalogue is discovered in the background so opening a session never
         // waits on a network round-trip. When it lands, publish the real model list.
