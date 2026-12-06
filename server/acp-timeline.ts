@@ -1,7 +1,7 @@
 import type { ProviderTimelineItem } from "@getpaseo/plugin/server/provider";
 import { asRecord, buildAcpToolItem, field, records } from "./acp-protocol.js";
 import { truncateUtf8 } from "./limits.js";
-import { InteractionAskSanitizer } from "./sanitize.js";
+import { AssistantTextSanitizer } from "./sanitize.js";
 
 type ToolItem = Extract<ProviderTimelineItem, { type: "tool_call" }>;
 type TextKind = "user_message" | "assistant_message" | "reasoning";
@@ -68,7 +68,7 @@ export class AcpTimeline {
     lastMessageId?: string;
     id: string;
     value: string;
-    sanitizer?: InteractionAskSanitizer;
+    sanitizer?: AssistantTextSanitizer;
     replayPrefixResolved?: boolean;
     replayPrefixBuffer?: string;
   };
@@ -206,7 +206,7 @@ export class AcpTimeline {
       lastMessageId: messageId,
       id: `${kind}:${this.scope}:${++this.sequence}`,
       value: "",
-      sanitizer: kind === "assistant_message" ? new InteractionAskSanitizer() : undefined,
+      sanitizer: kind === "assistant_message" ? new AssistantTextSanitizer() : undefined,
       replayPrefixResolved: false,
     };
     const raw = separator + chunk;

@@ -12,7 +12,7 @@
 
 import { StringDecoder } from "node:string_decoder";
 import { truncateUtf8 } from "./limits.js";
-import { InteractionAskSanitizer, sanitizeAssistantText } from "./sanitize.js";
+import { AssistantTextSanitizer, sanitizeAssistantText } from "./sanitize.js";
 
 const OUTPUT_TRUNCATED = "\n\n[output truncated]";
 
@@ -31,7 +31,7 @@ export interface TurnState {
   /** Text of the currently streaming block before joining with committedText. */
   blockText: string;
   /** Streaming-safe sanitizer for the active assistant text block. */
-  sanitizer: InteractionAskSanitizer;
+  sanitizer: AssistantTextSanitizer;
   /** Text accumulated from stream deltas, replaced by the authoritative assistant message. */
   text: string;
   /** Byte length of `text`, maintained incrementally so caps stay O(chunk). */
@@ -69,7 +69,7 @@ export function createTurnState(): TurnState {
     messageId: null,
     committedText: "",
     blockText: "",
-    sanitizer: new InteractionAskSanitizer(),
+    sanitizer: new AssistantTextSanitizer(),
     text: "",
     byteLength: 0,
     turnBytes: 0,

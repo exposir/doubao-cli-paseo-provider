@@ -1,5 +1,3 @@
-const OPEN_TAG = "<interaction_ask>";
-const CLOSE_TAG = "</interaction_ask>";
 const MAX_PENDING_TAG_BYTES = 32 * 1024;
 
 interface ParsedOption {
@@ -10,6 +8,22 @@ interface ParsedOption {
 interface ParsedQuestion {
   prompt?: string;
   options: ParsedOption[];
+}
+
+interface DeliveredFile {
+  source: string;
+  name?: string;
+}
+
+/**
+ * A pseudo-XML block Doubao emits as assistant text instead of calling a tool.
+ * `render` returns the replacement text, or null when the payload does not match
+ * the schema, in which case the raw tag is preserved verbatim.
+ */
+interface LeakedTag {
+  readonly open: string;
+  readonly close: string;
+  readonly render: (payload: string) => string | null;
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -81,12 +95,85 @@ function renderInteractionAsk(questions: readonly ParsedQuestion[]): string {
   return blocks.join("\n\n");
 }
 
+function parsePresentFiles(payload: string): DeliveredFile[] | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(payload);
+  } catch {
+    return null;
+  }
+  const root = asRecord(parsed);
+  if (!root) return null;
+  const raw = Array.isArray(root.artifacts)
+    ? root.artifacts
+    : Array.isArray(root.files)
+      ? root.files
+      : null;
+  if (!raw || raw.length === 0) return null;
+
+  const files: DeliveredFile[] = [];
+  for (const entry of raw) {
+    if (typeof entry === "string" && entry.trim()) {
+      files.push({ source: entry.trim() });
+      continue;
+    }
+    const record = asRecord(entry);
+    if (!record) return null;
+    const source = textField(record, "source", "path", "file", "url");
+    if (!source) return null;
+    const name = textField(record, "name", "title", "label");
+    files.push(name ? { source, name } : { source });
+  }
+  return files.length > 0 ? files : null;
+}
+
+function renderPresentFiles(files: readonly DeliveredFile[]): string {
+  const lines = ["**交付文件**"];
+  for (const file of files) {
+    lines.push(file.name ? `- ${file.name}：\`${file.source}\`` : `- \`${file.source}\``);
+  }
+  return lines.join("\n");
+}
+
+const INTERACTION_ASK: LeakedTag = {
+  open: "<interaction_ask>",
+  close: "</interaction_ask>",
+  render: (payload) => {
+    const questions = parseInteractionAsk(payload);
+    return questions ? renderInteractionAsk(questions) : null;
+  },
+};
+
+const PRESENT_FILES: LeakedTag = {
+  open: "<present_files>",
+  close: "</present_files>",
+  render: (payload) => {
+    const files = parsePresentFiles(payload);
+    return files ? renderPresentFiles(files) : null;
+  },
+};
+
+const LEAKED_TAGS: readonly LeakedTag[] = [INTERACTION_ASK, PRESENT_FILES];
+
+function matchOpenTag(input: string): LeakedTag | null {
+  for (const tag of LEAKED_TAGS) {
+    if (input.startsWith(tag.open)) return tag;
+  }
+  return null;
+}
+
+function isPartialOpenTag(input: string): boolean {
+  return LEAKED_TAGS.some((tag) => input.length < tag.open.length && tag.open.startsWith(input));
+}
+
 /**
- * Streaming-safe sanitizer for Doubao's leaked `<interaction_ask>{...}</interaction_ask>`
- * XML+JSON blocks. It holds back only a potential unclosed tag outside fenced code blocks
- * so emitted timeline text remains strictly append-only (monotonic prefix) for Paseo.
+ * Streaming-safe sanitizer for pseudo-XML blocks Doubao leaks into assistant text
+ * instead of calling a tool (`<interaction_ask>` questions, `<present_files>`
+ * deliveries). It holds back only a potential unclosed tag outside fenced code
+ * blocks so emitted timeline text remains strictly append-only (monotonic prefix)
+ * for Paseo.
  */
-export class InteractionAskSanitizer {
+export class AssistantTextSanitizer {
   private pending = "";
   private afterTagPending = "";
   private lineBuffer = "";
@@ -109,49 +196,57 @@ export class InteractionAskSanitizer {
     this.pending = "";
 
     while (input.length > 0) {
-      // Currently buffering inside an opened <interaction_ask> tag.
-      if (input.startsWith(OPEN_TAG) && !this.isProtectedCodeContext()) {
-        const closeIndex = findJsonCloseTag(input, OPEN_TAG.length);
+      // Fast path: plain text carries no tag and must not pay for code-context
+      // scanning, which copies the growing line buffer on every call.
+      if (input[0] !== "<") {
+        const nextTag = input.indexOf("<");
+        if (nextTag < 0) {
+          out += this.emitRaw(input);
+          break;
+        }
+        out += this.emitRaw(input.slice(0, nextTag));
+        input = input.slice(nextTag);
+      }
+
+      // Currently buffering inside an opened leaked tag.
+      const tag = matchOpenTag(input);
+      if (tag) {
+        // Only a real tag pays for code-context detection: it scans the line buffer,
+        // which grows with the message, so calling it per chunk would be quadratic.
+        if (this.isProtectedCodeContext()) {
+          out += this.emitRaw("<");
+          input = input.slice(1);
+          continue;
+        }
+        const closeIndex = findJsonCloseTag(input, tag.open.length, tag.close);
         if (closeIndex < 0) {
           if (Buffer.byteLength(input) <= MAX_PENDING_TAG_BYTES) {
             this.pending = input;
             break;
           }
           // Oversized unclosed tag: release the open tag verbatim and continue scanning.
-          out += this.emitRaw(OPEN_TAG);
-          input = input.slice(OPEN_TAG.length);
+          out += this.emitRaw(tag.open);
+          input = input.slice(tag.open.length);
           continue;
         }
-        const payload = input.slice(OPEN_TAG.length, closeIndex);
-        const rawTag = input.slice(0, closeIndex + CLOSE_TAG.length);
-        const questions = parseInteractionAsk(payload);
-        const rendered = questions
-          ? `${this.lastChar && this.lastChar !== "\n" ? "\n\n" : ""}${renderInteractionAsk(questions)}`
-          : rawTag;
-        input = input.slice(closeIndex + CLOSE_TAG.length);
-        if (questions) {
+        const payload = input.slice(tag.open.length, closeIndex);
+        const rawTag = input.slice(0, closeIndex + tag.close.length);
+        const rendered = tag.render(payload);
+        input = input.slice(closeIndex + tag.close.length);
+        if (rendered !== null) {
+          const block = `${this.lastChar && this.lastChar !== "\n" ? "\n\n" : ""}${rendered}`;
           if (!input) {
-            this.afterTagPending = rendered;
+            this.afterTagPending = block;
             break;
           }
-          out += this.emitRaw(rendered + (startsWithNewline(input) ? "" : "\n\n"));
+          out += this.emitRaw(block + (startsWithNewline(input) ? "" : "\n\n"));
         } else {
           out += this.emitRaw(rawTag);
         }
         continue;
       }
 
-      // Scan up to the next `<`.
-      const lt = input.indexOf("<");
-      if (lt < 0) {
-        out += this.emitRaw(input);
-        break;
-      }
-      if (lt > 0) {
-        out += this.emitRaw(input.slice(0, lt));
-        input = input.slice(lt);
-      }
-
+      // Not a leaked tag: `input` starts with `<` that may open something else.
       // Preserve code fences, inline code spans, and four-space code blocks verbatim.
       if (this.isProtectedCodeContext()) {
         out += this.emitRaw("<");
@@ -159,10 +254,8 @@ export class InteractionAskSanitizer {
         continue;
       }
 
-      if (input.startsWith(OPEN_TAG)) continue;
-
-      // Hold back if `input` is a genuine prefix of `<interaction_ask>`.
-      if (input.length < OPEN_TAG.length && OPEN_TAG.startsWith(input)) {
+      // Hold back if `input` is a genuine prefix of any leaked open tag.
+      if (isPartialOpenTag(input)) {
         this.pending = input;
         break;
       }
@@ -250,7 +343,7 @@ export class InteractionAskSanitizer {
   }
 }
 
-function findJsonCloseTag(input: string, start: number): number {
+function findJsonCloseTag(input: string, start: number, closeTag: string): number {
   let inString = false;
   let escaped = false;
   for (let index = start; index < input.length; index += 1) {
@@ -269,7 +362,7 @@ function findJsonCloseTag(input: string, start: number): number {
       inString = true;
       continue;
     }
-    if (input.startsWith(CLOSE_TAG, index)) return index;
+    if (input.startsWith(closeTag, index)) return index;
   }
   return -1;
 }
@@ -287,7 +380,7 @@ function isIndentedCodeLine(line: string): boolean {
 
 /** One-shot helper for complete assistant snapshots (e.g. stream-json assistant/result). */
 export function sanitizeAssistantText(text: string): string {
-  if (!text.includes(OPEN_TAG)) return text;
-  const sanitizer = new InteractionAskSanitizer();
+  if (!LEAKED_TAGS.some((tag) => text.includes(tag.open))) return text;
+  const sanitizer = new AssistantTextSanitizer();
   return sanitizer.push(text) + sanitizer.finish();
 }
