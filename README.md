@@ -1,6 +1,8 @@
 <div align="center">
   <img src="icon.png" width="112" alt="Doubao CLI provider for Paseo">
   <h1>Doubao CLI for Paseo</h1>
+
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](https://github.com/the-shop/mitnc/blob/v1.1/LICENSE)
   <p><strong>Bring ByteDance's official <code>doubao</code> coding agent into Paseo</strong> — streaming turns, native resume, dynamic model discovery, and a zero-dependency ACP v1 driver.</p>
   <p>
     <a href="https://paseo.sh/plugins/exposir/doubao-cli"><img alt="Paseo Plugin Registry: Listed" src="https://img.shields.io/badge/Paseo_Registry-listed-16a34a"></a>
