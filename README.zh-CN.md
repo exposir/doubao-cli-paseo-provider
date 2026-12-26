@@ -1,6 +1,8 @@
 <div align="center">
   <img src="icon.png" width="112" alt="Doubao CLI provider for Paseo">
   <h1>Doubao CLI for Paseo</h1>
+
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](https://github.com/the-shop/mitnc/blob/v1.1/LICENSE)
   <p><strong>把字节跳动官方 <code>doubao</code> CLI 接入 Paseo</strong>：流式输出、原生会话续聊、动态模型发现，以及零运行依赖的自研 ACP v1 驱动。</p>
   <p>
     <a href="https://paseo.sh/plugins/exposir/doubao-cli"><img alt="Paseo 官方插件市场：已收录" src="https://img.shields.io/badge/Paseo_Registry-已收录-16a34a"></a>
@@ -307,4 +309,4 @@ npm run scenarios # 日常任务、图片、长任务、并发上限
 
 ## 许可证
 
-[MIT](LICENSE)
+[MITNC-1.1](LICENSE)
